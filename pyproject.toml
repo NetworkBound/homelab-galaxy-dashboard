@@ -29,7 +29,11 @@ ignore = [
 # Ported test suites for the universe registry and the tour: dense table-driven
 # fixtures where short lambdas, `l` loop names and printf strings read best.
 "tests/test_universe.py" = ["E731", "E741", "F841", "B905", "B017", "UP031", "SIM117"]
-"tests/test_tour.py" = ["UP031"]
+"tests/test_tour.py" = ["UP031", "E731"]
+# Page-script tests: JavaScript assembled with printf strings and run through node.
+"tests/test_feedstate.py" = ["UP031"]
+"tests/test_final.py" = ["UP031"]
+"tests/test_fix3.py" = ["UP031", "SIM115"]
 "tests/test_lightstate.py" = ["C408"]
 "tests/test_moments.py" = ["UP031", "B007", "B905"]
 "tests/test_staticcache.py" = ["UP031", "SIM115", "B905"]

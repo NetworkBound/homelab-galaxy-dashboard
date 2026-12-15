@@ -1530,7 +1530,7 @@ class TestShortNames(unittest.TestCase):
                  ("Nokia switch", "switch", "Nokia"), ("ADVA FSP 150", "switch", "ADVA"),
                  ("TP-Link Deco Node 3", "network_device", "Deco 3"), ("U7 Pro", "ap", "U7 Pro"),
                  ("homeassistant", "guest_vm", "Home Assistant"), ("plex", "guest_lxc", "Plex"),
-                 ("udm-pro-se-Branch", "network_device", "UDM Branch"), ("Switch on UDM port 7", "switch", "UDM p7 switch"),
+                 ("udm-pro-se-Branch", "network_device", "UDM Branch"), ("Switch on UDM port 7", "switch", "UDM switch"),
                  ("idrac-22T4R52", "network_device", "iDRAC"), ("Camera NVR (remote)", "storage", "Camera NVR"),
                  ("Samsung TV", "tv_av", "Samsung TV")]
         for label, cls, want in cases:
@@ -2131,6 +2131,16 @@ class TestPresence(Base):
         res, _ = self.build(topo_fixture(), all_fixture(), T0 + DAY + 3600, store=store)
         self.assertNotIn("mac:" + anon[0], self.by_id(res))
 
+    def test_unnamed_guest_and_maker_id_show_a_word_not_an_id(self):
+        g = (("pve2", 101, "pihole", "lxc"), ("pve2", 950, "VM 950", "qemu"))
+        mesh = ("f0:00:00:00:00:63", "10.0.0.190", "deco-a1b2", "network_device")
+        res, _ = self.build(topo_fixture(extra_clients=[mesh], guests=g), all_fixture(), T0)
+        b = self.by_id(res)
+        self.assertEqual((b["vm:pve2:950"]["label"], b["vm:pve2:950"]["short"]), ("VM", "VM"))
+        self.assertEqual((b["mac:" + mesh[0]]["label"], b["mac:" + mesh[0]]["short"]), ("Deco", "Deco"))
+        for x in res["bodies"]:
+            self.assertNotRegex(str(x.get("short") or "") + " " + str(x.get("label") or ""), r"950|a1b2")
+
     def test_stopped_guest_stays_and_departed_guest_leaves_after_a_day(self):
         g = (("pve2", 101, "pihole", "lxc"), ("pve2", 102, "win", "qemu"))
         _, store = self.build(topo_fixture(guests=g), all_fixture(), T0)
@@ -2178,10 +2188,17 @@ class TestNames(Base):
 
     def test_raw_label_and_guest_names(self):
         for raw in ("10.0.0.5", "f0:00:00:00:06:66", "f0-00-00-00-06-66", "wiz_a1b2c3", "espressif-a1b2c3",
-                    "ip:10.0.0.5", ""):
+                    "ip:10.0.0.5", "", "deco-a1b2", "Deco_A1B2"):
             self.assertTrue(U.raw_label(raw), raw)
-        for ok in ("Storage Room", "work-laptop", "build-20261214", "iPhone", "dev-tools", "pve-node-2", "USW 24"):
+        for ok in ("Storage Room", "work-laptop", "build-20261214", "iPhone", "dev-tools", "pve-node-2", "USW 24",
+                   "srv-db01", "Printer-X1-0A1B", "Sensor-Hub-M3-0C2D", "Deco 3"):
             self.assertFalse(U.raw_label(ok), ok)
+        self.assertEqual(U.class_word({"class": "network_device", "label": "deco-a1b2"}), "Deco")
+        # ...except the placeholder Proxmox gives a guest nobody named (its own vmid)
+        self.assertTrue(U.is_anon({"id": "vm:pve2:950", "label": "VM 950"}))
+        self.assertTrue(U.is_anon({"id": "vm:pve2:951", "label": "CT951"}))
+        self.assertFalse(U.is_anon({"id": "vm:pve2:950", "label": "VM 7"}))
+        self.assertFalse(U.is_anon({"id": "vm:pve2:950", "label": "vm-builder"}))
         # a Proxmox guest's name is the operator's, whatever it looks like
         self.assertFalse(U.is_anon({"id": "vm:pve1:111", "label": "wiz_a1b2c3"}))
         self.assertTrue(U.is_anon({"id": "mac:f2:00:00:00:00:01", "label": "iPhone"}))     # randomised MAC

@@ -10,6 +10,7 @@ import re
 import sys
 import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -200,7 +201,7 @@ class Shape(unittest.TestCase):
         self.assertEqual((f["Sessions"]["v"], f["Playing"]["v"], f["Transcoding"]["v"], f["Live TV"]["v"]),
                          ("4", "2", "1", "Channel 4"))
         f = facts(a["asp:monitoring"])
-        self.assertEqual(f["Problems"]["v"], "3")              # Zabbix, pve2, freeradius; not the lab
+        self.assertEqual(f["Outages"]["v"], "3")              # Zabbix, pve2, freeradius; not the lab
         self.assertEqual(a["asp:monitoring"]["status"], "crit")
         self.assertEqual(f["Endpoints"]["s"], "warn")
 
@@ -216,7 +217,6 @@ class Missing(unittest.TestCase):
         self.assertEqual(res["problems"], [])
 
     def test_no_universe_keeps_pinned_anchor(self):
-        from unittest import mock
         with mock.patch.object(T.config, "TOUR_ANCHORS", {"asp:cameras": "vm:pve1:113"}):
             res = T.build({}, None, None, now=NOW)
         self.assertEqual(by_key(res)["asp:cameras"]["anchor"], "vm:pve1:113")
@@ -234,7 +234,7 @@ class Missing(unittest.TestCase):
         d = copy.deepcopy(DATA)
         d["zabbix"] = {"error": "auth"}
         a = by_key(T.build(d, UNI, SHOW, now=NOW))["asp:monitoring"]
-        self.assertNotIn("Problems", facts(a))
+        self.assertNotIn("Outages", facts(a))
         self.assertEqual(a["line"], "Zabbix feed unavailable")
 
     def test_unifi_zero_latency_is_absent(self):
@@ -346,6 +346,68 @@ class Problems(unittest.TestCase):
             "Proxmox: VM [pve2/debian-12-tmpl (qemu/9200)]: Not r"]}}
         p = T.build(d, UNI, None, now=NOW)["problems"]
         self.assertEqual(p, [{"host": "pve2", "text": "VM 9200 not running", "sev": 3, "lab": False, "n": 1}])
+
+    def test_away_device_is_not_an_outage(self):
+        """A device the universe calls away is not a red "no ping response" outage."""
+        u = copy.deepcopy(UNI)
+        u["bodies"] += [
+            body("mac:aa:00:00:00:00:01", "Samsung TV", "tv_av", "sys:home", status="down", down_why="gone", away=True),
+            body("mac:aa:00:00:00:00:02", "Old NAS", "server", "sys:home", status="down", down_why="gone"),
+            body("mac:aa:00:00:00:00:03", "Printer", "printer", "sys:home", status="down", down_why="offline"),
+            body("mac:aa:00:00:00:00:04", "Living TV", "tv_av", "sys:home"),            # same class, at home and up
+        ]
+        d = copy.deepcopy(DATA)
+        ping = lambda sev=4: {"n": 1, "sev": sev, "unack": 1, "names": ["ICMP: Unavailable by ICMP ping"],
+                              "top": [{"name": "ICMP: Unavailable by ICMP ping", "sev": sev}]}
+        d["zabbix"]["alert_hosts"] = {
+            "Samsung TV": ping(), "Old NAS": ping(), "Printer": ping(), "Living TV": ping(),
+            "debian-12-tmpl": {"n": 1, "sev": 4, "names": ["debian-12-tmpl is unreachable"]},
+        }
+        res = T.build(d, u, None, now=NOW)
+        by = {x["host"]: x for x in res["problems"]}
+        self.assertEqual((by["Samsung TV"]["sev"], by["Samsung TV"]["text"]), (1, "no ping response"))   # away
+        self.assertEqual(by["Old NAS"]["sev"], 1)                  # gone for days: the same rule the bodies use
+        self.assertEqual(by["Printer"]["sev"], 4)                  # offline = a real outage
+        self.assertEqual(by["Living TV"]["sev"], 4)                # up in the registry: Zabbix's word stands
+        self.assertEqual(by["debian-12-tmpl"]["sev"], 3)           # a stopped guest that does not answer: a warning
+        outages = [x["host"] for x in res["problems"] if x["sev"] >= 4 and not x["lab"]]
+        self.assertEqual(sorted(outages), ["Living TV", "Printer"])
+        mon = facts(by_key(res)["asp:monitoring"])
+        self.assertEqual(mon["Outages"]["v"], "2")                # the Monitoring stop counts the same list
+
+    def test_offline_device_is_an_outage_with_or_without_a_zabbix_row(self):
+        """One list: a device the registry holds as offline is an outage row whether Zabbix watches it or not."""
+        u = copy.deepcopy(UNI)
+        u["bodies"] += [
+            body("ip:deco3", "TP-Link Deco Node 3", "network_device", "sys:core", "Deco 3", status="down"),
+            body("ip:deco4", "Deco", "network_device", "sys:core", status="down", down_why="offline"),
+            body("mac:aa:00:00:00:00:03", "Printer", "printer", "sys:home", status="down", down_why="offline"),
+            body("mac:aa:00:00:00:00:05", "Bench AP", "ap", "sys:core", status="down", down_why="offline", lab=True),
+            body("mac:aa:00:00:00:00:06", "Old NAS", "server", "sys:home", status="down", down_why="gone"),
+            body("mac:aa:00:00:00:00:07", "Phone", "phone", "sys:home", status="down", down_why="gone", away=True),
+            body("k8s:node:w1", "worker-1", "k8s_node", "sys:pve1", status="down"),
+        ]
+        d = copy.deepcopy(DATA)
+        d["zabbix"]["alert_hosts"] = {"Printer": {"n": 1, "sev": 2, "unack": 1, "top": [{"name": "Toner low", "sev": 2}]}}
+        p = T.build_problems(d, T.Uni(u))
+        self.assertEqual([(x["host"], x["text"], x["sev"], x["lab"]) for x in p],
+                         [("Deco", "not responding", 4, False), ("Deco 3", "not responding", 4, False),
+                          ("Printer", "not responding", 4, False)])        # not the stopped template, lab, gone, away, k8s
+        res = T.build(d, u, None, now=NOW)
+        self.assertEqual(facts(by_key(res)["asp:monitoring"])["Outages"]["v"], "3")
+        self.assertEqual(by_key(res)["asp:monitoring"]["line"], "122 hosts watched, 3 outages")
+        d["zabbix"] = {"error": "auth"}                                    # the registry's word needs no Zabbix
+        self.assertEqual(len(T.build_problems(d, T.Uni(u))), 3)
+
+    def test_away_device_other_problems_are_warnings_at_most(self):
+        u = copy.deepcopy(UNI)
+        u["bodies"].append(body("mac:aa:00:00:00:00:01", "Samsung TV", "tv_av", "sys:home", status="down",
+                                down_why="gone", away=True))
+        d = copy.deepcopy(DATA)
+        d["zabbix"]["alert_hosts"] = {"Samsung TV": {"n": 2, "sev": 5, "top": [
+            {"name": "ICMP: Unavailable by ICMP ping", "sev": 4}, {"name": "Firmware check failed", "sev": 5}]}}
+        p = T.build(d, u, None, now=NOW)["problems"]
+        self.assertEqual([(x["host"], x["text"], x["sev"]) for x in p], [("Samsung TV", "firmware check failed", 3)])
 
     def test_lab_guest_problem_is_lab(self):
         d = copy.deepcopy(DATA)
@@ -482,6 +544,46 @@ class Story(unittest.TestCase):
         self.assertEqual([c["text"] for c in self.res["estate"]["story"]],
                          ["68.9 Mb/s across the estate right now", "8 containers and 1 VM running on 2 hosts"])
 
+    def test_guest_lines_use_the_one_guest_count(self):
+        """The guest lines count bench guests too, as the one count (universe.guest_counts) does, so a story
+        never disagrees with the header."""
+        u = story_uni()
+        u["bodies"] += [
+            body("vm:pve1:978", "lab-a", "guest_lxc", "sys:pve1", lab=True, cat="infra", m={"vmid": 978}),
+            body("vm:pve1:979", "lab-b", "guest_vm", "sys:pve1", lab=True, cat="infra", m={"vmid": 979}),
+            body("vm:pve1:980", "lab-c", "guest_lxc", "sys:pve1", lab=True, cat="infra", m={"vmid": 980}),
+        ]
+        for b in u["bodies"]:
+            if b["id"] in ("vm:pve1:112", "vm:pve1:113"):
+                b["cat"] = "media"
+        # what /api/universe carries: counts.guests and systems[].guests, from the same Proxmox list
+        up = lambda sid: sum(1 for b in u["bodies"] if b.get("system") == sid and b["class"].startswith("guest_")
+                             and b["status"] == "up")
+        tot = lambda sid: sum(1 for b in u["bodies"] if b.get("system") == sid and b["class"].startswith("guest_")
+                              and b.get("down_why") != "gone")
+        for sy in u["systems"]:
+            if sy["kind"] == "pvehost":
+                sy["guests"] = {"running": up(sy["id"]), "total": tot(sy["id"])}
+        run = up("sys:pve1") + up("sys:pve2")
+        u["counts"] = {"guests": {"running": run, "total": tot("sys:pve1") + tot("sys:pve2")}}
+        res = T.build(copy.deepcopy(DATA), copy.deepcopy(u), copy.deepcopy(SHOW), now=NOW)
+        sy = {x["id"]: x for x in res["systems"]}
+        gpu = [c["text"] for c in sy["sys:pve1"]["story"]]
+        self.assertIn("5 containers and 1 VM running on Mini", gpu)            # 3 + the two bench containers, + the VM
+        self.assertEqual(up("sys:pve1"), 6)
+        self.assertEqual(sy["sys:pve1"]["cats"]["infra"][-1]["text"], "3 of 4 infra guests running on Mini")  # as the block shows
+        est = [c["text"] for c in res["estate"]["story"]]
+        self.assertIn("10 containers and 2 VMs running on 2 hosts", est)       # 10 + 2 = the header's number
+        self.assertEqual(run, 12)
+        # the split and the one count disagree (a guest the registry has not caught up with): say the one number
+        u["counts"]["guests"]["running"] = 15
+        [s_ for s_ in u["systems"] if s_["id"] == "sys:pve1"][0]["guests"]["running"] = 8
+        res = T.build(copy.deepcopy(DATA), copy.deepcopy(u), copy.deepcopy(SHOW), now=NOW)
+        sy = {x["id"]: x for x in res["systems"]}
+        self.assertIn("8 guests running on Mini", [c["text"] for c in sy["sys:pve1"]["story"]])
+        self.assertIn("15 guests running on 2 hosts", [c["text"] for c in res["estate"]["story"]])
+        self.assertNotIn("containers and", " ".join(c["text"] for c in sy["sys:pve1"]["story"] + res["estate"]["story"]))
+
     def test_gone_and_lab_bodies_are_not_in_any_total(self):
         self.assertIn("3 of 4 network devices up", self.texts("sys:core"))   # not the gone switch, not the lab Juniper
         blob = json.dumps(self.res.get("systems")) + json.dumps(self.res.get("estate"))
@@ -552,6 +654,35 @@ class Story(unittest.TestCase):
         self.assertEqual(T.problem_text("active CRITICAL security finding", "security-mon")[0], "critical finding")
         self.assertEqual(T.problem_text("Alcatel Timetra TiMOS: Link down", "x")[0], "link down")
 
+    def test_security_finding_is_a_warning_not_an_outage(self):
+        # a security-monitor finding is a warning; the Threat row carries it
+        d = copy.deepcopy(DATA)
+        d["zabbix"]["alert_hosts"] = {"security-mon": {"n": 1, "sev": 5, "top": [
+            {"name": "active CRITICAL security finding", "sev": 5}]}}
+        p = T.build_problems(d, T.Uni(copy.deepcopy(UNI)))
+        self.assertEqual([(x["text"], x["sev"]) for x in p], [("critical finding", 3)])
+        res = T.build(d, copy.deepcopy(UNI), None, now=NOW)
+        self.assertEqual(facts(by_key(res)["asp:monitoring"])["Outages"]["v"], "0")
+        # the live monitor's own wording (it does not start with the severity) is a finding too
+        d["zabbix"]["alert_hosts"] = {"security-monitor": {"n": 2, "sev": 4, "top": [
+            {"name": "Multiple HIGH security findings on example.net", "sev": 4},
+            {"name": "Unreviewed CRITICAL security findings older than 24h (review backlog)", "sev": 2}]}}
+        p = T.build_problems(d, T.Uni(copy.deepcopy(UNI)))
+        self.assertEqual([x["sev"] for x in p], [3])
+        self.assertEqual(facts(by_key(T.build(d, copy.deepcopy(UNI), None, now=NOW))["asp:monitoring"])["Outages"]["v"], "0")
+
+    def test_monitoring_story_and_facts_count_the_same(self):
+        # the story line and the Outages fact count the same list
+        for u in (None, ups(state="battery", on_battery=True, runtime_s=1500), ups(state="battery", on_battery=True, runtime_s=240)):
+            d = copy.deepcopy(DATA)
+            if u is not None:
+                d["ups"] = u
+            a = by_key(T.build(d, copy.deepcopy(UNI), copy.deepcopy(SHOW), now=NOW))["asp:monitoring"]
+            n = int(facts(a)["Outages"]["v"])
+            self.assertTrue(n > 0)
+            self.assertEqual(a["story"][0]["text"], T._plural(n, "outage"), u)
+            self.assertTrue(a["line"].endswith(T._plural(n, "outage")), u)
+
 
 def ups(**kw):
     """sources.ups_body() shape: a rack UPS on line."""
@@ -599,7 +730,7 @@ class PowerUps(unittest.TestCase):
         a = self.power(ups(state="battery", on_battery=True, charge_pct=84, runtime_s=1500))
         f = facts(a)
         self.assertEqual((f["UPS"]["v"], f["UPS"]["s"], f["Battery"]["s"]), ("On battery", "warn", "warn"))
-        self.assertEqual(a["status"], "warn")
+        self.assertEqual(a["status"], "warn")                    # on battery is a warning until the battery is low
         self.assertEqual(a["line"], "On battery \u00b7 25 min left at 27 % load")
         self.assertEqual(a["story"][0], {"text": "Running on battery, 25 min left", "kind": "status", "prio": 1})
         # nearly empty: critical, whichever of the three signals says so
@@ -633,6 +764,57 @@ class PowerUps(unittest.TestCase):
         a = by_key(T.build(d, copy.deepcopy(UNI), {}, now=NOW))["asp:power"]
         self.assertEqual(a["status"], "unknown")
 
+    def problems(self, u, **dkw):
+        d = copy.deepcopy(DATA)
+        d.update(dkw)
+        d["ups"] = u
+        return T.build(d, copy.deepcopy(UNI), copy.deepcopy(SHOW), now=NOW)
+
+    def test_on_battery_is_the_first_problem_on_both_screens(self):
+        # on battery showed on the Power stop only (5 s a lap); the strips and the counts never knew
+        base = T.build(copy.deepcopy(DATA), copy.deepcopy(UNI), copy.deepcopy(SHOW), now=NOW)
+        self.assertFalse([p for p in base["problems"] if p["host"] == "UPS"])
+        self.assertFalse([p for p in self.problems(ups())["problems"] if p["host"] == "UPS"])      # on line: quiet
+        r = self.problems(ups(state="battery", on_battery=True, charge_pct=84, runtime_s=1500))
+        self.assertEqual(r["problems"][0], {"host": "UPS", "text": "on battery, 25 min left", "sev": 3, "lab": False,
+                                            "n": 1, "lead": True})
+        self.assertEqual(r["problems"][1:], base["problems"])            # ahead of everything, nothing else moved
+        self.assertGreaterEqual(max(p["sev"] for p in base["problems"]), 4)
+        a = by_key(r)
+        self.assertEqual(a["asp:power"]["status"], "warn")               # the stop and the chip agree: a warning
+        n0 = int(facts(by_key(base)["asp:monitoring"])["Outages"]["v"])
+        self.assertEqual(int(facts(a["asp:monitoring"])["Outages"]["v"]), n0)                      # not an outage until low
+        lo = self.problems(ups(state="battery", on_battery=True, runtime_s=240))
+        self.assertEqual(by_key(lo)["asp:power"]["status"], "crit")
+        self.assertEqual(int(facts(by_key(lo)["asp:monitoring"])["Outages"]["v"]), n0 + 1)         # low: counted
+        # nearly empty: the worst there is; no runtime: no number
+        for kw in ({"low_battery": True}, {"runtime_s": 240}, {"charge_pct": 15}):
+            p = self.problems(ups(state="battery", on_battery=True, **kw))["problems"][0]
+            self.assertEqual((p["host"], p["sev"]), ("UPS", 5), kw)
+        p = self.problems(ups(state="battery", on_battery=True, runtime_s=None))["problems"][0]
+        self.assertEqual(p["text"], "on battery")
+
+    def test_low_battery_on_line_is_a_warning(self):
+        r = self.problems(ups(low_battery=True, charge_pct=12))
+        p = [x for x in r["problems"] if x["host"] == "UPS"]
+        self.assertEqual(p, [{"host": "UPS", "text": "battery low", "sev": 3, "lab": False, "n": 1}])
+        self.assertEqual((by_key(r)["asp:power"]["status"], facts(by_key(r)["asp:power"])["UPS"]["s"]), ("warn", "warn"))
+        self.assertGreater(r["problems"].index(p[0]), 0)                 # an outage still comes first
+
+    def test_ups_row_needs_no_zabbix_and_a_dead_ups_is_not_a_problem(self):
+        r = self.problems(ups(state="battery", on_battery=True, runtime_s=1500), zabbix={"error": "auth"})
+        self.assertEqual([p["host"] for p in r["problems"]], ["UPS"])
+        self.assertEqual(r["feeds"]["problems"]["state"], "none")        # the list is still not "all clear"
+        stale = dict(ups(ok=False, age_s=420, reason="stale"), **UPS_DOWN)
+        never = dict(ups(ok=False, ts=None, age_s=None, reason="no reading yet"), **UPS_DOWN)
+        for u in (stale, never, {}, "junk", None):
+            self.assertFalse([p for p in self.problems(u)["problems"] if p["host"] == "UPS"], u)
+
+    def test_stale_age_is_capped(self):
+        for age, want in ((420, "7 min ago"), (80000, "22 h ago"), (86401, "over a day ago"), (1e9, "over a day ago")):
+            f = facts(self.power(dict(ups(ok=False, age_s=age, reason="stale"), **UPS_DOWN)))
+            self.assertEqual((f["UPS"]["v"], f["UPS"]["u"], f["UPS"]["s"]), ("\u2013", want, ""), age)
+
     def test_warm_inlet_outranks_the_battery_detail(self):
         d = copy.deepcopy(DATA)
         d["telemetry"]["inlet_c"] = 44.0
@@ -650,7 +832,6 @@ class Install(unittest.TestCase):
             def __init__(self, body, mimetype=None, headers=None):
                 self.body, self.mimetype, self.headers = body, mimetype, headers
         fake.Response = Resp
-        from unittest import mock
         patcher = mock.patch.dict(sys.modules, {"flask": fake})   # a real flask may already be imported
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -663,16 +844,26 @@ class Install(unittest.TestCase):
                     return fn
                 return deco
         D = copy.deepcopy(DATA)
-        T._cache.update(at=0.0, body=None)
+        T._cache.update(at=0.0, body=None, slot=None)
         T.install(App(), D)
-        r1 = routes["/api/tour"]()
-        self.assertEqual(json.loads(r1.body)["v"], 1)
-        D["unifi"]["wifi"] = 99
-        r2 = routes["/api/tour"]()                        # inside CACHE_S: same body
-        self.assertEqual(r1.body, r2.body)
-        T._cache["at"] = 0.0
-        r3 = routes["/api/tour"]()
-        self.assertIn('"v":"99"', r3.body)
+        clock = [1797300000.2]
+        with mock.patch.object(T.time, "time", side_effect=lambda: clock[0]):
+            r1 = routes["/api/tour"]()
+            self.assertEqual(json.loads(r1.body)["v"], 1)
+            D["unifi"]["wifi"] = 99
+            clock[0] = 1797300004.9                       # same 5 s wall-clock slot: the same body
+            r2 = routes["/api/tour"]()
+            self.assertEqual(r1.body, r2.body)
+            clock[0] = 1797300005.0                       # the next slot: a new build
+            r3 = routes["/api/tour"]()
+            self.assertIn('"v":"99"', r3.body)
+
+    def test_cache_slot_is_wall_clock_aligned(self):
+        # the wall and the TV poll 1.5 s into the same 10 s beat; requests 0.4 s apart share one build, and a
+        # request that came 4 s after a build but in the next slot does not get the old one
+        self.assertEqual(T.cache_slot(1797300001.5), T.cache_slot(1797300001.9))
+        self.assertNotEqual(T.cache_slot(1797300004.0), T.cache_slot(1797300006.0))
+        self.assertEqual(T.cache_slot(1797300010.0) - T.cache_slot(1797300000.0), int(10 // T.CACHE_S))
 
 
 if __name__ == "__main__":

@@ -25,6 +25,14 @@
   html,body{margin:0;height:100%;background:#02040c;overflow:hidden;cursor:none}
   body.mouse{cursor:default}
   body{font:400 var(--fs-s)/1.35 var(--font);color:var(--ink);font-feature-settings:"tnum" 1;-webkit-font-smoothing:antialiased}
+  /* ?uhd=1 (a screen with a 3840-wide viewport): nexus.js lays the body out at the 1920-px design size and
+     scales it to the viewport with one transform (inline width/height/transform; a transformed body is the containing block
+     of every position:fixed child). True black page so OLED pixels are off; the vh lengths become % of the design height. */
+  html.nx-uhd,body.nx-uhd{background:#000}
+  body.nx-uhd{position:absolute;left:0;top:0;transform-origin:0 0}
+  body.nx-uhd .letterbox{height:8.5%}
+  body.nx-uhd #scprog{bottom:1.6%}
+  body.nx-uhd.nx-showcase #caption{bottom:calc(8.5% + 14px)}
   #c{position:fixed;inset:0;display:block;transition:opacity 1.6s var(--ease)}
   /* boot veil: the scene renders behind it until every first-view asset is resident (nexus.js bootTick) */
   body.nx-boot #c{opacity:0}
@@ -61,7 +69,8 @@
   .hud{position:fixed;pointer-events:none;transition:opacity .5s var(--ease),transform .5s var(--ease)}
   #clock{top:20px;left:24px;font-size:var(--fs-l);font-weight:600;color:var(--ink);line-height:1.1}
   #date{top:44px;left:24px;font-size:var(--fs-s);color:var(--ink2)}
-  /* problems chip: one calm line in the shared vocabulary ("Mail · SMTP down"), at most 3 + "+N more".
+  /* problems chip: one calm line in the shared vocabulary ("Mail · SMTP down"), at most 3 entries (the same
+     problem on several hosts is one entry) + the rest counted by class ("+12 warnings · 6 lab").
      A dot carries the status (red = a real outage, amber = warning, grey = lab); the chip is neutral and never wider than its
      content. Healthy = "All systems normal". It fades in and out and crossfades its content (.swap) - nothing pops (§9.4). */
   #alert{top:17px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:14px;padding:5px 12px 5px 11px;
@@ -89,6 +98,7 @@
   .r .k{color:var(--ink2);flex:none;width:96px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .r .v{margin-left:auto;font-size:var(--fs-m);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right}
   .r .v small{font-size:var(--fs-s);color:var(--ink2)}
+  .r.fit .k{width:auto}
   .r .bar{flex:1;max-width:64px;height:4px;border-radius:2px;background:rgba(240,246,252,.08);overflow:hidden}
   .r .bar b{display:block;height:100%;background:#6e7681;border-radius:2px;transition:width .8s ease}
   .r .bar b.warn{background:var(--warn)}.r .bar b.crit{background:var(--crit)}
@@ -153,6 +163,9 @@
     background:linear-gradient(180deg,rgba(2,4,12,.45) 0,rgba(2,4,12,0) 9vh),
                linear-gradient(0deg,rgba(2,4,12,.5) 0,rgba(2,4,12,0) 12vh),
                radial-gradient(ellipse at center,rgba(0,0,0,0) 62%,rgba(0,0,0,.2) 100%)}
+  body.nx-uhd #vig{background:linear-gradient(180deg,rgba(2,4,12,.45) 0,rgba(2,4,12,0) 9%),
+               linear-gradient(0deg,rgba(2,4,12,.5) 0,rgba(2,4,12,0) 12%),
+               radial-gradient(ellipse at center,rgba(0,0,0,0) 62%,rgba(0,0,0,.2) 100%)}
   /* while the camera travels, the side panels dim to ~35 % (eased) and return at the hold; the caption stays */
   body.nx-leg .panel,body.nx-leg #legend{opacity:.35}
   /* showtime modes (body classes from showtime.js) */
@@ -169,6 +182,26 @@
   body.nx-showcase #vig{opacity:.6}
   body.nx-showcase .panel,body.nx-showcase #clock,body.nx-showcase #date,body.nx-showcase #legend,body.nx-showcase #updated,body.nx-showcase #alert{opacity:0;transition:opacity .6s var(--ease)}
   body.nx-showcase #caption{bottom:calc(8.5vh + 14px)}
+  /* ---- dark and wake ----
+     dark stage (the screen that follows presence): the canvas AND every piece of HUD fade to 0 over 2 s on a pure-black page (#02040c is
+     12/255 - too bright for an off screen), then nexus.js stops the loop. nb-deep keeps the same picture. */
+  html.nb-dark,html.nb-dark body{background:#000}
+  body.nb-dark #c,body.nb-dark #vig,body.nb-dark #labels,body.nb-dark .hud,body.nb-dark .panel,body.nb-dark .letterbox,body.nb-dark #scprog,body.nb-dark #pick,body.nb-dark #detail{opacity:0!important;transition:opacity 2s linear!important}
+  /* wake: the canvas is back at once (black until the first new frame: nb-black; then the reveal mask), the HUD stays out
+     until the last 0.6 s of the reveal (nb-waking -> nb-hudin) */
+  body.nb-black #c{opacity:0!important;transition:none!important}
+  html:has(body.nb-black),body.nb-black{background:#000}
+  body.nb-waking #c{transition:none!important}
+  body.nb-waking .hud,body.nb-waking .panel,body.nb-waking #labels{opacity:0!important;transition:none!important}
+  body.nb-hudin .hud,body.nb-hudin .panel,body.nb-hudin #labels{transition:opacity .6s linear!important}
+  /* OLED care (LITE, ?bed=1): nexus.js writes `translate` (the orbit) and toggles nx-dim (40 % after 30 s unchanged);
+     filter:opacity multiplies with the element's own opacity rules. nx-hudoff: LITE after 10 min without input. */
+  body.nx-oled .hud,body.nx-oled .panel{transition:opacity .5s var(--ease),transform .5s var(--ease),filter 2s linear}
+  body.nx-oled #alert{transition:opacity .32s var(--ease),border-color .6s var(--ease),filter 2s linear}
+  body.nx-oled .nx-dim{filter:opacity(.4)}
+  body.nx-hudoff .hud,body.nx-hudoff .panel,body.nx-hudoff #labels{filter:opacity(0)!important}
+  /* ?bed=1&fc=1 (test only): the frame counter's corner (bottom-left 136 x 20 CSS px) stays clear of the scrim and labels */
+  body.nx-fc #vig,body.nx-fc #labels,body.nx-fc .letterbox.bottom{clip-path:polygon(0 0,100% 0,100% 100%,136px 100%,136px calc(100% - 20px),0 calc(100% - 20px))}
 </style>
 </head>
 <body class="nx-boot">
@@ -206,7 +239,8 @@
 (function(){
   var DAYS=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
   var MON=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-  function tick(){var d=new Date(),p=function(n){return (n<10?'0':'')+n};
+  function tick(){if(document.body.classList.contains('nb-dark'))return;   /* no clock while the screen is dark */
+    var d=new Date(),p=function(n){return (n<10?'0':'')+n};
     document.getElementById('clock').textContent=p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());
     document.getElementById('date').textContent=DAYS[d.getDay()]+' '+d.getDate()+' '+MON[d.getMonth()]+' '+d.getFullYear();}
   tick();setInterval(tick,1000);
@@ -238,10 +272,10 @@ window.NB_PULSE_SHARED=true;</script>
     window.loadScripts([
       '/static/universe_layout.js?v=4',
       '/static/motion.js?v=3',
-      '/static/bodies3d.js?v=7',
-      '/static/nexus.js?v=61',
-      '/static/lightsync.js?v=17',
-      '/static/showtime.js?v=9'
+      '/static/bodies3d.js?v=8',
+      '/static/nexus.js?v=62',
+      '/static/lightsync.js?v=18',
+      '/static/showtime.js?v=10'
     ]);
   });
 })();

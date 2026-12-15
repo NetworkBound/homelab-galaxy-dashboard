@@ -49,6 +49,41 @@
  * Keys: 1-5 modes (showtime.js), space = free-roam next, p = toggle the
  * showcase flythrough locally.
  */
+/* ============================================== PAGE PROFILES ==============================================
+ * Query flags (all optional; no flag = the TV kiosk that follows the wall and the room's presence):
+ *   ?bed=1   a second-room stream profile: the page is rendered on a GPU host (1920x1080 CSS at DPR 2) and streamed
+ *            to a TV that has no usable browser of its own, only while somebody is watching. It:
+ *            - never pauses or goes dark on room presence (no dark stages, no nb-dark / nb-asleep classes);
+ *            - runs the WHOLE tour itself ("solo") while the wall's lightstate is stale (the wall is dark whenever its
+ *              room is empty): the wall's own stop list (the last list the wall published, fresh or stale; the
+ *              /api/tour aspects as a cold-start fallback), one bar per leg, two bars per stop, three at an overview or
+ *              the stream ride, on a 150 BPM grid (or the wall's published bpm). Every arrival is SCHEDULED (anchor +
+ *              whole bars, never "when a frame noticed") and lands on the frame nearest the grid time;
+ *            - follows the wall's lightstate exactly like the kiosk TV whenever it is fresh (sync); a wall that goes
+ *              dark (lightstate phase "dark") or stale hands straight back to the solo tour;
+ *            - plays moments regardless of room presence (lightstate `moment` when the wall is awake, else the
+ *              moments stream / the GET /api/moments buffer), with the moment rate limits applied client-side;
+ *            - OLED burn-in protection on every HUD element: a +-8 px orbit (period 4-6 min, own phase each), a fade
+ *              to 40 % after 30 s without a value change; nothing static stays above 50 % opacity for > 3 min;
+ *            - full quality: render scale 1.0, ladder floor 0.88 (RS_K [1, 0.88]), bloom never switched off, never LITE.
+ *   ?bed=1&fc=1  TEST ONLY: draws a frame counter for dropped / duplicated frame analysis of the stream (a shipped
+ *            stream URL never sets it). Geometry, in CSS px of the 1920x1080 viewport (x2 in device px at DPR 2):
+ *            bottom-left corner, 16 cells of 8x8 CSS px in a row from x = 0 (MSB first, bit 15 .. bit 0) at y 1064..1072
+ *            (row A = the bits) and the same 16 cells inverted directly below at y 1072..1080 (row B = NOT bits), i.e. a
+ *            2 x 16 cell block of 128 x 16 CSS px. White (255,255,255) = 1, black (0,0,0) = 0; decode a cell as 1 when
+ *            row A is brighter than row B. Value = the page's rendered-frame count mod 65536 (+1 per composer.render, i.e.
+ *            per frame the page drew). Drawn in the final GL pass after the grade, so it is in the same frame as the scene.
+ *            NEXUS.FC() returns the current value.
+ *   ?lite=1  LITE (smart-TV web engines / phones): 8-bit chain, fixed 0.72 scale, the burn-in protection (orbit,
+ *            fade, HUD hidden after 10 min without input) and _1k moment sprites.
+ *   ?awake=1 no presence pause (remote viewers).
+ *   ?uhd=1   UHD (opt-in; a 4K TV opening the page in a 3840-wide viewport): the 1920x1080 design scaled to the
+ *            viewport by one transform on <body> (4K-crisp HUD text), the canvas on its own 3840x2160 x s ladder
+ *            driven by rAF intervals (uhdTick), true-black page. Combines with lite=1 (kept: 8-bit chain, burn-in
+ *            care). Test flag: uhdrs=<rung> pins a rung.
+ * Page state, presence-following kiosk only: window.NB_DARK = {state: "awake"|"dark"|"deep"|"waking", since: ms,
+ * restores: n, lastWakeMs: n}; body classes nb-dark (stage 1), nb-deep (stage 2) and nb-asleep whenever state != awake.
+ */
 (function () {
   'use strict';
   /* ---- identity: everything site-specific arrives on window.CONFIG ----
@@ -56,6 +91,24 @@
      normalised it before this file is loaded, so this is a plain read. */
   var C = window.CONFIG || {};
   function esc(x) { return String(x == null ? '' : x).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+  /* UHD (opt-in, ?uhd=1, for a screen whose layout viewport is 3840 wide). The page is DESIGNED at 1920 CSS px wide: with
+     uhd=1 the body is laid out at that design size and scaled to the real viewport by one transform, so every HUD element,
+     label and scrim keeps its 1080p place and size while its text is rasterised at the device resolution. The 3D canvas
+     gets a backing store of up to 3840x2160 on its own frame-time ladder (uhdTick, by the PERF block). viewW()/viewH()
+     are the DESIGN size: every pixel computation in this file (camera aspect, label projection, picking, canvas size) uses
+     them. Without uhd=1 they are innerWidth/innerHeight and nothing else here runs. */
+  var UHD = /(?:^|[?&])uhd=1(?:&|$)/.test(location.search);
+  function uhdScale() { return window.innerWidth > 0 ? window.innerWidth / 1920 : 1; }
+  function viewW() { return UHD ? 1920 : window.innerWidth; }
+  function viewH() { return UHD ? window.innerHeight / uhdScale() : window.innerHeight; }
+  function uhdLayout() {
+    if (!UHD) return;
+    var b = document.body;
+    document.documentElement.classList.add('nx-uhd'); b.classList.add('nx-uhd');
+    b.style.width = viewW() + 'px'; b.style.height = viewH() + 'px';
+    b.style.transform = 'scale(' + uhdScale() + ')';
+  }
+  uhdLayout();
   var CAT = {}, CATS = (C.categories && C.categories.length ? C.categories.slice()
                         : ['ai', 'media', 'network', 'monitor', 'web', 'infra']);
   CATS.forEach(function (k) { CAT[k] = C.catHex ? C.catHex(k) : 0x8fb0d0; });
@@ -102,8 +155,29 @@
   /* LITE: TV browsers (a smart TV's own web engine) and phones have a fraction of a desktop GPU. They
      get the 8-bit chain (no half-float scene buffer), fewer haze sprites and a lower render-scale ladder; ?lite=1 or
      nxflags `lite` forces it on any device, ?lite=0 forces it off. */
-  var LITE = /[?&]lite=0/.test(location.search) ? false : !!(NXF.lite || /[?&]lite=1/.test(location.search) || /Tizen|SMART-TV|SmartTV|Web0S|webOS|CrKey|Android TV|AFT[A-Z]|Mobi/i.test(navigator.userAgent));
+  /* page profiles (header block above): BED = the second-room stream page, FC = its test-only frame counter */
+  var BED = /[?&]bed=1(?:&|$)/.test(location.search), FC = BED && /[?&]fc=1(?:&|$)/.test(location.search);
+  var LITE = (/[?&]lite=0/.test(location.search) || (BED && !/[?&]lite=1/.test(location.search))) ? false : !!(NXF.lite || /[?&]lite=1/.test(location.search) || /Tizen|SMART-TV|SmartTV|Web0S|webOS|CrKey|Android TV|AFT[A-Z]|Mobi/i.test(navigator.userAgent));
   if (LITE) { NXF.ldr = 1; NXF.nohaze = 1; }
+  /* who follows the room's presence: only the kiosk next to the wall. LITE, the stream profile and ?awake=1 keep
+     rendering whoever is (not) in that room */
+  var PRESENCE_PAGE = !(LITE || BED || /[?&]awake=1/.test(location.search));
+  /* the beat grid of the tour (netscene.js T_BPM: ?bpm= / 150); the wall's published bpm wins once seen */
+  var TOUR_BPM = (function () { var m = /[?&]bpm=(\d+)/.exec(location.search); return clamp0(m ? +m[1] : 150, 70, 200); })();
+  function clamp0(v, a, b) { v = +v || 0; return v < a ? a : v > b ? b : v; }
+  function tourBar() { return 240 / TOUR_BPM; }            // seconds per bar (4 beats): 1.6 s at 150 BPM
+  /* page state (the watchdog and the tests read it). Only a presence-following kiosk (PRESENCE_PAGE) ever leaves "awake". */
+  var NB_DARK = window.NB_DARK = { state: 'awake', since: Date.now(), restores: 0, lastWakeMs: 0 };
+  /* while the screen is dark no rAF callback of this page runs - ours stops by itself, and lightsync.js (loaded after this
+     file, its own perpetual rAF loop for the pixel sampler) is HELD: its callbacks wait in RAF_HELD and run at the wake.
+     A dark page then only wakes for its few timers (page CPU p50 <= 3 % dark / 1 % deep). PRESENCE_PAGE only. */
+  var RAF0 = window.requestAnimationFrame.bind(window), RAF_HELD = [];
+  if (PRESENCE_PAGE) window.requestAnimationFrame = function (cb) {
+    if (NB_DARK.state === 'deep' || (NB_DARK.state === 'dark' && !RENDER_ACTIVE)) { RAF_HELD.push(cb); return -1 - RAF_HELD.length; }
+    return RAF0(cb);
+  };
+  function rafFlush() { var h = RAF_HELD.splice(0); for (var i = 0; i < h.length; i++) RAF0(h[i]); }
+  function live() { return NB_DARK.state === 'awake' || NB_DARK.state === 'waking'; }   // HUD timers / polls run only then
   var $ = function (id) { return document.getElementById(id); };
   var U_TIME = { value: 0 };
   /* HUD keep-out (2026-10-04 review): long comet streams and route/link lines crossed the header text, the node cards
@@ -124,7 +198,7 @@
     function rc(id) {
       var e = document.getElementById(id); if (!e) return null;
       var cs = getComputedStyle(e); if (cs.display === 'none' || +cs.opacity < 0.05) return null;
-      var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 ? { x1: r.left - 6, y1: r.top - 6, x2: r.right + 6, y2: r.bottom + 6 } : null;
+      var r = e.getBoundingClientRect(), k = UHD ? uhdScale() : 1; return r.width > 0 && r.height > 0 ? { x1: r.left / k - 6, y1: r.top / k - 6, x2: r.right / k + 6, y2: r.bottom / k + 6 } : null;
     }
     HUDR.status = rc('status'); HUDR.l = rc('card-l'); HUDR.r = rc('card-r'); HUDR.cap = rc('caption'); HUDR.n++;
   }
@@ -222,8 +296,23 @@
   var canvas = $('c');
   var scene = new THREE.Scene();
   scene.fog = new THREE.FogExp2(0x02040c, 0.00022);
-  var cam = new THREE.PerspectiveCamera(42, innerWidth / innerHeight, 1, 6000);
+  var cam = new THREE.PerspectiveCamera(42, viewW() / viewH(), 1, 6000);
   var rndr = new THREE.WebGLRenderer({ canvas: canvas, antialias: false, powerPreference: 'high-performance' });
+  /* deep stage: after a context loss + restore, three's OLD managers still listen on every geometry / texture /
+     material, and a later dispose() deletes the pre-loss GL objects through them ("object does not belong to this context",
+     a console warning per object). Every GL object is tagged with the context generation it was created in, and a delete
+     of an object from an earlier generation is skipped - it died with the old context. */
+  var GL_GEN = { n: 0, skipped: 0 };
+  (function () {
+    var gl = rndr.getContext();
+    [['createBuffer', 'deleteBuffer'], ['createTexture', 'deleteTexture'], ['createFramebuffer', 'deleteFramebuffer'], ['createRenderbuffer', 'deleteRenderbuffer'],
+     ['createProgram', 'deleteProgram'], ['createShader', 'deleteShader'], ['createVertexArray', 'deleteVertexArray'], ['createQuery', 'deleteQuery'],
+     ['createSampler', 'deleteSampler'], ['fenceSync', 'deleteSync']].forEach(function (pr) {
+      var mk = gl[pr[0]], del = gl[pr[1]]; if (typeof mk !== 'function' || typeof del !== 'function') return;
+      gl[pr[0]] = function () { var o = mk.apply(gl, arguments); if (o) { try { o.__nxGen = GL_GEN.n; } catch (e) { } } return o; };
+      gl[pr[1]] = function (o) { if (o && o.__nxGen !== undefined && o.__nxGen !== GL_GEN.n) { GL_GEN.skipped++; return; } return del.apply(gl, arguments); };
+    });
+  })();
   /* ============================== render scale (2026-10-05 perf) ==============================
      The TV is typically a 4K panel at DPR 2, often on a GPU that is shared with other work (an NVR detector, say). The 3D scene does NOT need
      3840x2160: it renders at RS.s x the native drawing-buffer size and the compositor upscales the canvas (bilinear);
@@ -238,13 +327,28 @@
      composer.render 0.52-0.57 ms at s 0.712 vs 0.74-0.85 ms at s 1.0 (timer queries, same frames,
      NEXUS.hold), 60 fps both, GPU util 29-45 % either way. Native resolution keeps 1-px orbit lines, lanes and star
      points from shimmering through the bilinear upscale; perfTick still steps the scale down when the GPU is contended. */
-  var BASE_PR = Math.min(window.devicePixelRatio || 1, 2), RS_MAX_PIX = 8.3e6;
+  var BASE_PR = UHD ? 2 : Math.min(window.devicePixelRatio || 1, 2), RS_MAX_PIX = 8.3e6;
   var U_PR = { value: BASE_PR }, U_CAPK = { value: 1 }, U_LINEK = { value: 1 };
   var RS = { s: 1, sMax: 1, lock: 0 };
   (function () { var m = /(?:^|,)rs=([0-9.]+)/.exec(String(window.NX_FLAGS || (function () { try { return localStorage.getItem('nxflags'); } catch (e) { return ''; } })() || '')); if (m) RS.lock = clamp(+m[1], 0.25, 1); })();
+  /* UHD: the canvas is the 1920x1080 design box at pixel ratio 2 x s, i.e. a 3840x2160 x s backing store. Rungs: 0.50 is a
+     1920x1080 scene (the start), 1.00 native 4K; 0.42 and 0.36 sit under the start so a GPU that cannot hold 1080p falls to
+     today's LITE size (0.72 x 1080p = 0.36) before the glow is given up. uhdMaxS(): never more scene pixels than the device
+     has (uhd=1 in a plain 1920 @1x window tops out at 0.50; 3840 @2x does not double up). ?uhdrs=<rung> pins one (test). */
+  var UHD_K = [0.36, 0.42, 0.50, 0.60, 0.72, 0.85, 1.00], UHD_START = 2, UHD_PIN = null, UHD_SAVED = null;
+  function uhdMaxS() { return clamp(uhdScale() * (window.devicePixelRatio || 1) / 2, 0.5, 1); }
+  function uhdTop() { var i = UHD_K.length - 1; while (i > UHD_START && UHD_K[i] > RS.sMax + 1e-6) i--; return i; }
+  if (UHD) {
+    RS.sMax = uhdMaxS(); RS.s = UHD_K[UHD_START];
+    var uhdMatch = /(?:^|[?&])uhdrs=([0-9.]+)(?:&|$)/.exec(location.search);
+    if (uhdMatch && UHD_K.indexOf(+uhdMatch[1]) >= 0) RS.s = UHD_PIN = +uhdMatch[1];
+    else {
+      try { var uhdSaved = +localStorage.getItem('nx.uhd.rs'); if (UHD_K.indexOf(uhdSaved) >= 0) RS.s = UHD_SAVED = Math.min(uhdSaved, UHD_K[uhdTop()]); } catch (e) { }
+    }
+  }
   function rsMaxFor(w, h) { var px = w * h * BASE_PR * BASE_PR; return px > 0 ? clamp(Math.sqrt(RS_MAX_PIX / px), 0.25, 1) : 1; }
-  RS.sMax = rsMaxFor(innerWidth, innerHeight); RS.s = RS.lock || RS.sMax * (LITE ? 0.72 : 1);
-  rndr.setSize(innerWidth, innerHeight);
+  if (!UHD) { RS.sMax = rsMaxFor(viewW(), viewH()); RS.s = RS.lock || RS.sMax * (LITE ? 0.72 : 1); }
+  rndr.setSize(viewW(), viewH());
   rndr.setPixelRatio(BASE_PR * RS.s);
   U_PR.value = BASE_PR * RS.s; U_CAPK.value = RS.s; U_LINEK.value = RS.s;
   // Tone mapping moved to the END of the chain (gradePass below). This is three r128: the
@@ -290,7 +394,7 @@
     this.renderTarget1.setSize(ew, eh); this.renderTarget2.setSize(ew, eh);
     for (var i = 0; i < this.passes.length; i++) this.passes[i].setSize(ew, eh);
   };
-  composer.setSize(innerWidth, innerHeight);
+  composer.setSize(viewW(), viewH());
   composer.addPass(new THREE.RenderPass(scene, cam));
   /* bloom (2026-10-05 perf): the same UnrealBloomPass bright-pass + 5-mip separable blur as before, but
      - its resolution is pinned to the NATIVE screen (bright target = native/2, exactly what it was at 4K) instead of
@@ -301,7 +405,7 @@
      SrcAlpha/One blend the copy used, the sum clamped like the RGBA8 scene buffer), so the picture does not change -
      it just stops costing a 4K read-modify-write and a 1080p write + read per frame. */
   var bloom = new THREE.UnrealBloomPass(new THREE.Vector2(256, 256), 1.0, 0.72, 0.7);
-  var NATIVE = { w: innerWidth * BASE_PR, h: innerHeight * BASE_PR };
+  var NATIVE = { w: viewW() * (UHD ? 1 : BASE_PR), h: viewH() * (UHD ? 1 : BASE_PR) };
   /* HDR bloom: the bright-pass is a soft threshold on the HDR value (what is ABOVE 1.0 glows, in proportion to the excess,
      so a dim star never blooms and a bright core blooms smoothly), its targets are half-float too (a core several times
      brighter than white spreads a proportionally wider glow instead of saturating), and the whole chain runs at a quarter
@@ -359,11 +463,18 @@
     uniforms: { tDiffuse: { value: null }, uExp: { value: GRADE.exp }, uSat: { value: GRADE.sat }, uVig: { value: GRADE.vig },
                 b1: { value: bloom.renderTargetsVertical[0].texture }, b2: { value: bloom.renderTargetsVertical[1].texture }, b3: { value: bloom.renderTargetsVertical[2].texture },
                 b4: { value: bloom.renderTargetsVertical[3].texture }, b5: { value: bloom.renderTargetsVertical[4].texture },
-                uF: { value: [0, 0, 0, 0, 0] }, uStr: { value: 1 }, uGrain: { value: GRADE.grain }, uCon: { value: GRADE.con }, uT: { value: 0 } },
+                uF: { value: [0, 0, 0, 0, 0] }, uStr: { value: 1 }, uGrain: { value: GRADE.grain }, uCon: { value: GRADE.con }, uT: { value: 0 },
+                // blue-noise dither, wake reveal + core flash, the stream profile's test frame counter (fc=1)
+                tBN: { value: null }, uBN: { value: 0 }, uBNOff: { value: new THREE.Vector2() },
+                tRev: { value: null }, uRevTex: { value: 0 }, uRevOn: { value: 0 }, uRevP: { value: 1 }, uRevF: { value: 0.15 }, uAspect: { value: 16 / 9 },
+                tFlash: { value: null }, uFlashTex: { value: 0 }, uFlash: { value: new THREE.Vector4(0.5, 0.5, 0.1, 0) }, uFlashCell: { value: new THREE.Vector4(0, 0, 1, 1) },
+                uFc: { value: 0 }, uFcOn: { value: 0 }, uFcCell: { value: 16 } },
     defines: HDR ? { NX_HDR: 1 } : {},
     vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
     fragmentShader: [
       'uniform sampler2D tDiffuse, b1, b2, b3, b4, b5; uniform float uExp, uSat, uVig, uStr, uGrain, uCon, uT; uniform float uF[5]; varying vec2 vUv;',
+      'uniform sampler2D tBN, tRev, tFlash; uniform float uBN, uRevTex, uRevOn, uRevP, uRevF, uAspect, uFlashTex, uFc, uFcOn, uFcCell;',
+      'uniform vec2 uBNOff; uniform vec4 uFlash, uFlashCell;',
       'vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0); }',
       'float h12(vec2 p){ vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }',
       'void main(){',
@@ -386,7 +497,28 @@
       '  vec2 q = vUv - 0.5; float v = 1.0 - uVig * smoothstep(0.16, 0.5, dot(q, q));',
       '  c *= v;',
       '  float n = h12(gl_FragCoord.xy + fract(uT * 7.31) * 113.0) + h12(gl_FragCoord.yx * 1.37 + fract(uT * 3.17) * 71.0) - 1.0;',
-      '  c += n * (0.6 / 255.0 + uGrain * sqrt(max(l, 0.0)) * (1.0 - l));',
+      // film grain stays as texture; the banding dither is the baked blue noise when it is loaded (+-0.75 LSB, offset per
+      // frame, before the 8-bit write), else the old +-0.6 LSB triangular hash
+      '  c += n * uGrain * sqrt(max(l, 0.0)) * (1.0 - l);',
+      '  if (uBN > 0.5) c += (texture2D(tBN, (gl_FragCoord.xy + uBNOff) / 128.0).rgb - 0.5) * (1.5 / 255.0); else c += n * (0.6 / 255.0);',
+      // wake reveal: a pixel shows once the progress passes its mask value (centre first, out along two spiral arms), with a
+      // soft edge uRevF (>= 0.12 of the mask range); the baked fx.reveal mask, else a procedural two-arm spiral
+      '  if (uRevOn > 0.5) {',
+      '    vec2 ru = vec2(vUv.x, (vUv.y - 0.5) / uAspect + 0.5), rq = ru - 0.5; float m;',
+      '    if (uRevTex > 0.5) m = texture2D(tRev, ru).r;',
+      '    else { float rr = length(rq) * 1.55, th = atan(rq.y, rq.x); m = clamp(rr * (0.82 + 0.18 * cos(2.0 * th - 5.0 * log(max(rr, 0.02)))), 0.0, 1.0); }',
+      '    float ra = clamp((uRevP * (1.0 + uRevF) - m) / uRevF, 0.0, 1.0); c *= ra * ra * (3.0 - 2.0 * ra); }',
+      // core flash on the current subject (fx.supernova cells 0-3 at 0.5 scale; a warm PSF without the atlas): drawn after the
+      // mask, so it is the only light on the black first frames
+      '  if (uFlash.w > 0.0) {',
+      '    vec2 fd = vec2((vUv.x - uFlash.x) * uAspect, vUv.y - uFlash.y) / uFlash.z;',
+      '    if (abs(fd.x) < 1.0 && abs(fd.y) < 1.0) {',
+      '      vec3 fl; if (uFlashTex > 0.5) { vec4 ft = texture2D(tFlash, (uFlashCell.xy + fd * 0.5 + 0.5) / uFlashCell.zw); fl = ft.rgb * ft.a; }',
+      '      else fl = vec3(1.0, 0.86, 0.72) * exp(-dot(fd, fd) * 10.0);',
+      '      c += fl * uFlash.w; } }',
+      // ?bed=1&fc=1 (test only): the frame counter, bottom-left, 2 rows x 16 cells (row A bits MSB first, row B inverted)
+      '  if (uFcOn > 0.5) { vec2 fp = gl_FragCoord.xy / uFcCell;',
+      '    if (fp.x < 16.0 && fp.y < 2.0) { float bit = mod(floor(uFc / exp2(15.0 - floor(fp.x))), 2.0); c = vec3(fp.y >= 1.0 ? bit : 1.0 - bit); } }',
       '  gl_FragColor = vec4(c, 1.0); }'
     ].join('\n')
   });
@@ -397,6 +529,7 @@
     gradePass.render = function () {
       // bloom.strength is driven per frame (beat, threat hit); the mip weights are UnrealBloomPass's lerpBloomFactor()
       var u = gradePass.uniforms; u.uStr.value = bloom.strength; u.uT.value = SIM_T;
+      gradeFrame(u);
       for (var i = 0; i < 5; i++) u.uF.value[i] = lerp(BF[i], 1.2 - BF[i], bloom.radius);
       return render0.apply(gradePass, arguments);
     };
@@ -464,7 +597,10 @@
     var m = new RegExp('(?:^|,)\\s*' + name + '=([^,]+)').exec(String(window.NX_FLAGS || (function () { try { return localStorage.getItem('nxflags'); } catch (e) { return ''; } })() || ''));
     return m ? (isNaN(+m[1]) ? m[1].trim() : +m[1]) : def;
   }
-  var SKY = { file: String(nxv('sky', 'galaxy2/sky/deep_sky.jpg')), close: nxv('skyclose', 0.35), wide: nxv('skywide', 0.42),
+  /* the close-up sky level 0.5 (was 0.35): the plate's stars, far galaxies and dust read in the corners of the host /
+     category close-ups instead of flat black (largest flat-dark region 20 % -> 12 %); the sky stays black, it only
+     stops being a flat void on a phone */
+  var SKY = { file: String(nxv('sky', 'galaxy2/sky/deep_sky.jpg')), close: nxv('skyclose', 0.5), wide: nxv('skywide', 0.42),
               rot: String(nxv('skyrot', '0.79:0.3:0.6')).split(':').map(Number), fill: nxv('skyfill', 1.0), wideK: 0, src: null, voids: null, fillers: 0, bakeMs: 0,
               stops: [], stopFill: nxv('skystops', 0), floor: nxv('skyfloor', 13), over: 1.5, step: 8, rounds: 6, maxFill: 1400, allow: nxv('skyallow', 1), allowCut: 3, patch: 0.82, dark: 0, stopFillers: 0, stopsShort: 0, sig: '', pend: '', wait: 0, t: 0, busy: false };
   var sky = new THREE.Mesh(new THREE.SphereGeometry(5000, 48, 24), new THREE.MeshBasicMaterial({ map: null, color: 0x000000, side: THREE.BackSide, depthWrite: false, depthTest: false, fog: false }));
@@ -649,7 +785,7 @@
      (same rot, same size), with a core that no longer clips (peak ~0.91 where the v1 core is ~1.0 by design), so the
      bulge keeps its structure and the 8-bit LITE target is not saturated across the whole core. A v1 manifest, a
      missing key or a v2 file that fails to load keeps the v1 plate. */
-  var G2MAN = G2 && typeof fetch === 'function' ? fetch('/static/assets/galaxy2/manifest.json', { cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; }) : null;
+  var G2MAN = G2 && typeof fetch === 'function' ? fetch((window.nbAsset || String)('/static/assets/galaxy2/manifest.json'), { cache: window.nbAsset ? 'default' : 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; }) : null;
   var G2V2 = { map: null, used: [] };
   function plateV2(m) {
     if (G2V2.map) return G2V2.map;
@@ -697,7 +833,7 @@
   (function () {
     var left = 3;
     function done() { if (--left === 0) FILL.ready = true; }
-    function img(name, cb) { var im = new Image(); im.onload = function () { cb(im); done(); }; im.onerror = function () { console.warn('nexus: filler failed', name); done(); }; im.src = '/static/assets/' + G2B + 'nebulae/' + name; }
+    function img(name, cb) { var im = new Image(); im.onload = function () { cb(im); done(); }; im.onerror = function () { console.warn('nexus: filler failed', name); done(); }; im.src = (window.nbAsset || String)('/static/assets/' + G2B + 'nebulae/' + name); }
     img('neb_ha.png', function (im) { FILL.ha = im; });
     img('neb_o3.png', function (im) { FILL.o3 = im; });
     img('neb_cirrus_tile.png', function (im) {
@@ -1205,7 +1341,7 @@
     if (NXF.nodeep) { DEEP.ready = true; return; }
     var R = rng(20261008), _d = new THREE.Vector3(), _a = new THREE.Vector3(), _b = new THREE.Vector3(), _n = new THREE.Vector3();
     // the two wide shots' poses (overviewShot() itself is not callable yet: the director section is below)
-    var tV = Math.tan((cam.fov * Math.PI / 180) / 2), tH = tV * (innerWidth / Math.max(1, innerHeight));
+    var tV = Math.tan((cam.fov * Math.PI / 180) / 2), tH = tV * (viewW() / Math.max(1, viewH()));
     function frame(pos, look) {
       var F = look.clone().sub(pos).normalize(), Rt = new THREE.Vector3().crossVectors(F, new THREE.Vector3(0, 1, 0)).normalize(), U = new THREE.Vector3().crossVectors(Rt, F);
       // a point behind the frame at screen (sx, sy) in [-1, 1], at distance dist from its camera
@@ -1317,7 +1453,7 @@
      subject on empty black (13 of 26 holds had 4-9 void cells of 24). Each stop frame is tested after the ones before it
      were painted, so stops that share a piece of sky share its fillers. */
   function skyFrame(pos, look, gain, key) {
-    var tV = Math.tan((cam.fov * Math.PI / 180) / 2), tH = tV * (innerWidth / Math.max(1, innerHeight));
+    var tV = Math.tan((cam.fov * Math.PI / 180) / 2), tH = tV * (viewW() / Math.max(1, viewH()));
     var F = look.clone().sub(pos).normalize(), Rt = new THREE.Vector3().crossVectors(F, new THREE.Vector3(0, 1, 0));
     if (Rt.lengthSq() < 1e-6) Rt.set(1, 0, 0); Rt.normalize();
     return { pos: pos.clone(), F: F, R: Rt, U: new THREE.Vector3().crossVectors(Rt, F), tH: tH, tV: tV, gain: gain, key: key || '' };
@@ -1656,7 +1792,7 @@
     STARS.push(S); return S;
   }
   function glareTick() {
-    var pxK = innerHeight / (2 * Math.tan(cam.fov * Math.PI / 360));
+    var pxK = viewH() / (2 * Math.tan(cam.fov * Math.PI / 360));
     for (var i = 0; i < STARS.length; i++) {
       var S = STARS[i], o = S.o, p = typeof o.pos === 'function' ? o.pos() : o.pos, lv = S.lvl * S.vis;
       if (!p || lv < 0.01) { S.psf.visible = false; S.cor.visible = false; if (S.spk) S.spk.visible = false; continue; }
@@ -2011,7 +2147,7 @@
   // 2026-10-08b: in the photographic look the rockets (a 3D model flying the bridge / WAN curves) are the most "3D rendered"
   // thing on screen and the measured streams already carry the same relations - they stay home (nxflags rockets = back)
   if (HDR && !NXF.rockets) NXF.norocket = 1;
-  if (!NXF.norocket) fetch('/static/assets/rocket.json').then(function (r) { return r.json(); }).then(function (j) {
+  if (!NXF.norocket) fetch((window.nbAsset || String)('/static/assets/rocket.json')).then(function (r) { return r.json(); }).then(function (j) {
     var g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(j.pos), 3));
     g.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(j.nrm), 3));
@@ -2058,6 +2194,9 @@
   // the galaxy labels carry no node id in their class (nexus.html knows no node names)
   NODES.forEach(function (n) { L_gal[n.id] = mkLabel('gal node', '<b>' + esc(n.name) + '</b><span></span>'); L_gal[n.id].halfW = 12; L_gal[n.id].centered = true; });
   var L_edge = mkLabel('gal edge', '<b>Cloudflare edge</b><span></span>'); L_edge.halfW = 14; L_edge.centered = true;
+  /* the galaxy names are placed BEFORE the Internet label (labelsTick walks `labels` in order = priority), so
+     the Internet line is the one that gives way when the two meet in a wide shot (see the L_sun branch in labelsTick) */
+  labels.splice(labels.indexOf(L_sun), 1); labels.splice(labels.indexOf(L_edge) + 1, 0, L_sun);
   var L_gw = mkLabel('planet', '<b>Gateway</b><span></span>'), L_sw = mkLabel('planet', '<b>Switch</b><span></span>'), L_ap = mkLabel('planet', '<b>AP</b><span></span>');
   L_gw.halfW = 9; L_sw.halfW = 9; L_ap.halfW = 9; L_gw.centered = true; L_sw.centered = true; L_ap.centered = true;
   // pool of 200 entity labels: reused for guest stars (galaxy/category shots) OR client
@@ -2144,9 +2283,9 @@
   function projectObstacle(o, worldPos, worldR, camDist) {
     _obP.copy(worldPos).project(cam);
     if (_obP.z >= 1 || _obP.x < -1.3 || _obP.x > 1.3 || _obP.y < -1.3 || _obP.y > 1.3 || camDist < 1) { o.active = false; return; }
-    o.x = (_obP.x * 0.5 + 0.5) * innerWidth; o.y = (-_obP.y * 0.5 + 0.5) * innerHeight;
+    o.x = (_obP.x * 0.5 + 0.5) * viewW(); o.y = (-_obP.y * 0.5 + 0.5) * viewH();
     var halfVFOV = (cam.fov * Math.PI / 180) / 2;
-    o.r = (worldR / camDist) / Math.tan(halfVFOV) * (innerHeight / 2);
+    o.r = (worldR / camDist) / Math.tan(halfVFOV) * (viewH() / 2);
     o.active = true;
   }
   function circleRectOverlap(cx, cy, cr, bx1, by1, bx2, by2) {
@@ -2215,6 +2354,10 @@
     if (s !== L._leadTx) { if (!L._leadTx) L.lead.style.opacity = '1'; L._leadTx = s; L.lead.style.transform = s; }
   }
   var PLACED = new Float64Array(4 * 320), PLACED_N = 0, _p2 = new THREE.Vector3();
+  /* last frame's boxes (a pool label coming home checks them too, so it never takes a spot a later label holds) */
+  var PLACED_PREV = new Float64Array(4 * 320), PREV_N = 0, LBL_HOME_N = 6, LBL_HOME_T = 0.6;
+  /* the Internet label's clearance from an already-placed name: [dx, dy] to take a side, and the smaller pair to keep it */
+  var SUN_CLR_IN = [16, 26], SUN_CLR_HOLD = [8, 14];
   var SLOT_DIR = [[0, -1], [0, 1], [1, 0], [-1, 0], [0.7071, -0.7071], [-0.7071, -0.7071], [0.7071, 0.7071], [-0.7071, 0.7071]];
   // hub-name leader: a hairline from the star's rim to the nearest point of the label box (callout-ring slots only)
   function hubLead(L, on, sx, sy, rpx, bx, by, bw, bh) {
@@ -2273,7 +2416,9 @@
   function placedPush(a, b, c, d) { if (PLACED_N + 4 > PLACED.length) return; PLACED[PLACED_N] = a; PLACED[PLACED_N + 1] = b; PLACED[PLACED_N + 2] = c; PLACED[PLACED_N + 3] = d; PLACED_N += 4; }
   function labelsTick(dt) {
     flushLabelMeasureNow();
-    var W = innerWidth, H = innerHeight, placed = PLACED; PLACED_N = 0;
+    var W = viewW(), H = viewH(), placed = PLACED;
+    for (var pv = 0; pv < PLACED_N; pv++) PLACED_PREV[pv] = PLACED[pv];
+    PREV_N = PLACED_N; PLACED_N = 0;
     LBL_K = 1 - Math.exp(-dt / 0.045);
     // the top/bottom HUD band + the two node-card zones only exist to dodge chrome that's
     // actually ON SCREEN — but the showcase hides every bit of it (cards/clock/date/status/
@@ -2356,9 +2501,15 @@
         // label only moves when its old slot genuinely clashes now — without this, two labels
         // near each other could trade sides every frame as their projected order flickered
         var first = L._ci == null ? -1 : L._ci;
-        for (var k = -1; k < LBL_CANDS.length; k++) {
-          var ci = k < 0 ? first : k;
-          if (ci < 0 || (k >= 0 && ci === first)) continue;
+        /* come home: a label that took a far slot while the camera was still arriving (or while its star was
+           crowded) kept it for the whole hold and floated 100 px off its star, across a neighbouring
+           galaxy. While it holds a far slot the near ones (the anchor row and one row either side) are probed first;
+           once one has been clear for LBL_HOME_T against this frame's AND last frame's boxes, it moves there, once. The
+           held slot still wins every other frame, so nothing hops. */
+        var homing = first >= LBL_HOME_N && L._vis, homeOk = false;
+        for (var k = homing ? -1 - LBL_HOME_N : -1; k < LBL_CANDS.length; k++) {
+          var ci = k < -1 ? k + 1 + LBL_HOME_N : k < 0 ? first : k;
+          if (ci < 0 || (k >= 0 && (ci === first || (homing && ci < LBL_HOME_N)))) continue;
           var cd = LBL_CANDS[ci], side = cd[0], dy = cd[1] * (h + 6), reach = cd[2] || 0;
           var cx = side > 0 ? x0 + 14 + reach * w : x0 - w - 14 - reach * w, cy = y0 + dy - h * 0.5;
           var bx1 = cx - pad, by1 = cy - pad, bx2 = cx + w + pad, by2 = cy + h + pad;
@@ -2372,8 +2523,13 @@
           if (onObstacle) continue;                                                                 // a core/sun disc (or a hub star) — never park a label on top of it
           var clash = false;
           for (var q = 0; q < PLACED_N; q += 4) { if (bx1 < placed[q + 2] && bx2 > placed[q] && by1 < placed[q + 3] && by2 > placed[q + 1]) { clash = true; break; } }
-          if (!clash) { x = cx; y = cy; placedPush(bx1, by1, bx2, by2); shown = true; L._ci = ci; break; }
+          if (!clash && k < -1) {
+            for (var qp = 0; qp < PREV_N; qp += 4) { if (qp !== L._pq && bx1 < PLACED_PREV[qp + 2] && bx2 > PLACED_PREV[qp] && by1 < PLACED_PREV[qp + 3] && by2 > PLACED_PREV[qp + 1]) { clash = true; break; } }
+            if (!clash) { homeOk = true; if (!(L._homeT >= LBL_HOME_T)) clash = true; }   // clear, but not for long enough yet
+          }
+          if (!clash) { x = cx; y = cy; L._pq = PLACED_N; placedPush(bx1, by1, bx2, by2); shown = true; L._ci = ci; break; }
         }
+        L._homeT = homeOk ? (L._homeT || 0) + dt : 0;
         if (!shown) { hideLabel(L); continue; }
         if (L.lead) { placeLabel(L, x, y); placeLeader(L, x0, y0, w, h); continue; }   // placed first so the leader sees the damped box position
         var far = cam.position.distanceTo(L.pos) > 420;
@@ -2385,6 +2541,30 @@
         var lw = L.w || ((L.halfW || 10) / 100 * W * 2), half = lw / 2 + 6;
         if (inHud || x0 < half || x0 > W - half) { hideLabel(L); continue; }
         x = x0 + L.off[0]; y = y0 + L.off[1];
+        /* the Internet label. Its line sat directly on top of the hub's "<name> · N guests" line in the overview: no
+           box overlap, but two centred lines 29 px apart read as one two-line label. It now keeps a real clearance
+           (SUN_CLR_IN) from every name already placed (the galaxies go first), and when the usual spot under the star is
+           too close it takes the mirrored spot above the star; neither clear = hidden (the galaxy name is the higher
+           priority). The side it holds is kept while it still clears the smaller SUN_CLR_HOLD, so the camera's sway
+           never makes it hop; the default side is only re-chosen while the label layer is faded out for a flight. */
+        if (L === L_sun && OBSTACLES[2].active) {
+          var sOb = OBSTACLES[2], sH = L.h || 22, sHeld = L._vis && labelFade > 0.3, sSide = sHeld ? (L._side || 0) : 0, sGot = -1, sunY = 0;
+          var sBelow = Math.max(y, sOb.y + sOb.r + H * 0.008 + 3);                    // never on the star's own disc (as before)
+          for (var sTry = 0; sTry < 2 && sGot < 0; sTry++) {
+            var sv = sTry === 0 ? sSide : 1 - sSide, sClr = sHeld && sTry === 0 ? SUN_CLR_HOLD : SUN_CLR_IN;
+            sunY = sv ? 2 * sOb.y - sBelow - sH : sBelow;
+            var s1 = x - half, s2 = sunY - 3, s3 = x + half, s4 = sunY + sH + 3, sBad = s1 < 0 || s3 > W || s2 < topBand || s4 > botBand;
+            if (!sBad && !SC.active && ((s3 > sX && s2 < sY) || (s4 > cY0 && s2 < cY1 && (s1 < cXL || s3 > cXR)))) sBad = true;
+            if (!sBad && hudBoxes && hudHit(s1, s2, s3, s4)) sBad = true;
+            for (var so = 0; so < OBSTACLES.length && !sBad; so++) { var sO2 = OBSTACLES[so]; if (so !== 2 && sO2.active && circleRectOverlap(sO2.x, sO2.y, sO2.r, s1, s2, s3, s4)) sBad = true; }
+            for (var sq = 0; sq < PLACED_N && !sBad; sq += 4) if (s1 - sClr[0] < placed[sq + 2] && s3 + sClr[0] > placed[sq] && s2 - sClr[1] < placed[sq + 3] && s4 + sClr[1] > placed[sq + 1]) sBad = true;
+            if (!sBad) sGot = sv;
+          }
+          if (sGot < 0) { hideLabel(L); continue; }
+          L._side = sGot; y = sunY; placedPush(x - half, y - 3, x + half, y + sH + 3);
+          placeLabel(L, x, y);
+          continue;
+        }
         // landmarks can clash with EACH OTHER too, not just with pool labels routing around
         // them (verified on screen: THE ESTATE's overview angle put the WAN landmark and
         // the U7 Pro planet label close enough to genuinely overlap). A SINGLE fixed nudge
@@ -3835,7 +4015,7 @@
   /* manifest (Blender bake): the class atlas, per-class look, optional galaxy discs + birth flipbook. Absent -> the
      procedural atlas above. Loaded once; a later manifest would need a reload (the TV reloads on deploy anyway). */
   function loadManifest() {
-    fetch('/static/assets/universe/manifest.json', { cache: 'no-store' }).then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); }).then(function (man) {
+    fetch((window.nbAsset || String)('/static/assets/universe/manifest.json'), { cache: window.nbAsset ? 'default' : 'no-store' }).then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); }).then(function (man) {
       UNI.man = man;
       var at = man.atlas || {};
       if (B3) {      // 3D bodies: no class atlas / turntables / pulse or death sheets; the manifest still gives sizes + tints
@@ -3887,7 +4067,7 @@
     }).catch(function () { BOOT.manifest = true; /* no manifest yet: procedural atlas */ });
   }
   function pollUniverse() {
-    if (!UL || UNI.freeze) return;                 // UNI.freeze: QA only (an injected document stays on screen)
+    if (!UL || UNI.freeze || !live()) return;                 // UNI.freeze: QA only (an injected document stays on screen)
     fetch('/api/universe', { cache: 'no-store' }).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
       .then(function (d) { UNI.polls++; var t0 = performance.now(); try { uniApply(d); } catch (e) { UNI.lastErr = String(e); console.error('nexus universe', e); } cpuMark('uniApply', t0); BOOT.uni = true; })
       .catch(function (e) { UNI.fails++; UNI.lastErr = String(e); BOOT.uni = true; });
@@ -4326,7 +4506,7 @@
   }
   // what is under a click: the nearest projected body within ~28 px (a galaxy core or a site counts within its disc)
   function dcPick(px, py) {
-    var best = null, bd = 28 * 28, W = innerWidth, H = innerHeight;
+    var best = null, bd = 28 * 28, W = viewW(), H = viewH();
     function test(p, kind, ref, r) {
       _dp.copy(p).project(cam); if (_dp.z >= 1 || _dp.z <= -1) return;
       var x = (_dp.x * 0.5 + 0.5) * W, y = (-_dp.y * 0.5 + 0.5) * H, d = (x - px) * (x - px) + (y - py) * (y - py), lim = Math.max(bd, (r || 0) * (r || 0));
@@ -4344,7 +4524,7 @@
   }
   addEventListener('pointerdown', function (e) {
     if (e.target && e.target.closest && e.target.closest('#detail')) return;
-    var hit = dcPick(e.clientX, e.clientY);
+    var hit = dcPick(UHD ? e.clientX / uhdScale() : e.clientX, UHD ? e.clientY / uhdScale() : e.clientY);
     if (hit) dcOpen(hit.kind, hit.ref, false); else dcClose();
   });
   var mouseT = 0;
@@ -4370,7 +4550,7 @@
     if (performance.now() > DC.until) { dcClose(); return; }
     if (!dcWorld(_dp)) { dcClose(); return; }
     _dp.project(cam); if (_dp.z >= 1) { dcClose(); return; }
-    var W = innerWidth, H = innerHeight, x = (_dp.x * 0.5 + 0.5) * W, y = (-_dp.y * 0.5 + 0.5) * H, el = $('detail');
+    var W = viewW(), H = viewH(), x = (_dp.x * 0.5 + 0.5) * W, y = (-_dp.y * 0.5 + 0.5) * H, el = $('detail');
     var pk = $('pick'), ptx = 'translate3d(' + x.toFixed(1) + 'px,' + y.toFixed(1) + 'px,0)'; if (pk._tx !== ptx) { pk._tx = ptx; pk.style.transform = ptx; }
     if (!DC.h) DC.h = el.offsetHeight || 180;
     // a card the tour opened docks in the right column under the node card (it never covers the subject); a clicked
@@ -4379,7 +4559,7 @@
     if (DC.auto) { cx = W - 24 - DC.W; cy = H * HUDZ.cardY1 + 14; }
     var tx = 'translate3d(' + Math.round(cx) + 'px,' + Math.round(cy) + 'px,0)'; if (el._tx !== tx) { el._tx = tx; el.style.left = '0'; el.style.top = '0'; el.style.transform = tx; }
   }
-  setInterval(function () { if (DC.on) dcRender(); }, 2000);
+  setInterval(function () { if (DC.on && live()) dcRender(); }, 2000);
 
   /* ============================== director / shots ============================== */
   // establishing "OVERVIEW" shot, computed live from the bounding sphere of both galaxy
@@ -4600,15 +4780,33 @@
   /* NETWORK CORE (sys:core): the switch fabric itself - the gateway star and its switch stars, closer and from a
      quarter-turn round, so the core -> home pair of stops reads as two different shots of one star system */
   var _CORE_VIEW = new THREE.Vector3(-0.38, 0.66, 0.65).normalize();
+  /* the star-cluster stops (Network core, Home, Wi-Fi, GPU -> Core) framed against the galaxy plates instead of
+     points on black. One table of knobs (NEXUS.P1): the view direction, the fit
+     distance and how far the look point leans toward the nearer galaxy. */
+  /* tuning note: the first framing was [-0.38, 0.66, 0.65] x1.08 / [0.15, 0.62, 0.77] x1.06 /
+     x1.15 lift 0.45 / back x1 up 0.5 = points on black (largest flat-dark region 17 / 11 / 15 / 37 %); a lower, wider view puts
+     the two galaxy plates and the sun behind the clusters: 2 / 5 / 2 / 5 %, mean 40-53, 9:16 crop 40-66 */
+  var P1 = { coreDir: [-0.15, 0.25, 0.95], coreK: 1.6, coreLean: 0, netDir: [0.1, 0.25, 0.95], netK: 1.6, netLean: 0,
+             aspNetK: 1.7, aspNetLift: 0.2, strBack: 1.8, strUp: 0.2, strLook: 0.24 };
+  var _p1d = new THREE.Vector3(), _p1g = new THREE.Vector3();
+  function p1Lean(look, k) {                                   // lean the look point toward the nearer host galaxy
+    if (!k) return look;
+    var best = null, bd = 1e9; NODES.forEach(function (n) { var g = galaxies[n.id]; if (!g || n.gone) return; var d = g.world.distanceTo(look); if (d < bd) { bd = d; best = g; } });
+    if (best) look.lerp(best.world, k); return look;
+  }
   function coreShot() {
-    var sh = fitShot(NET_C, NETD.R_HUB + NETD.TIER + 34, _CORE_VIEW, 1.08);
-    _side.set(_CORE_VIEW.x, 0, _CORE_VIEW.z).normalize(); sh.look.addScaledVector(_side, 22); sh.pos.addScaledVector(_side, 22);
+    _p1d.fromArray(P1.coreDir).normalize();
+    var sh = fitShot(NET_C, NETD.R_HUB + NETD.TIER + 34, _p1d, P1.coreK);
+    if (P1.coreLean) { var lk = p1Lean(NET_C.clone(), P1.coreLean); sh.pos.add(lk).sub(NET_C); sh.look.copy(lk); }
+    _side.set(_p1d.x, 0, _p1d.z).normalize(); sh.look.addScaledVector(_side, 22); sh.pos.addScaledVector(_side, 22);
     return sh;
   }
   function netShot() {
     if (!UNI.on) return fitShot(NET_C, bandFor('clients')[1] + 25, _NET_VIEW, 1.05);
-    var sh = fitShot(NET_C, NETD.R_LBL + 14, _NET_VIEW, 1.06);
-    _side.set(_NET_VIEW.x, 0, _NET_VIEW.z).normalize(); sh.look.addScaledVector(_side, 34); sh.pos.addScaledVector(_side, 34);
+    _p1d.fromArray(P1.netDir).normalize();
+    var sh = fitShot(NET_C, NETD.R_LBL + 14, _p1d, P1.netK);
+    if (P1.netLean) { var lk = p1Lean(NET_C.clone(), P1.netLean); sh.pos.add(lk).sub(NET_C); sh.look.copy(lk); }
+    _side.set(_p1d.x, 0, _p1d.z).normalize(); sh.look.addScaledVector(_side, 34); sh.pos.addScaledVector(_side, 34);
     return sh;
   }
   // a wired/AP stop: the parent planet plus every body attached to it
@@ -4716,6 +4914,7 @@
      stop name - never an error, never a stall. */
   var TOUR = { ok: false, aspects: {}, problems: null, ts: 0 };
   function pollTour() {
+    if (!live()) return;
     fetch('/api/tour', { cache: 'no-store' }).then(function (r) { if (!r.ok) throw new Error('tour ' + r.status); return r.json(); }).then(function (d) {
       var m = {}; ((d && d.aspects) || []).forEach(function (a) { if (a && typeof a.key === 'string' && a.key.indexOf('asp:') === 0) m[a.key] = a; });
       TOUR.ok = true; TOUR.aspects = m; TOUR.problems = d && Array.isArray(d.problems) ? d.problems : null; TOUR.ts = Date.now();
@@ -4744,11 +4943,12 @@
       var C = R.role === 'guest' && R.F && R.F.gal ? R.F.gal.world : isNetF(R.F) ? NET_C : (R.F && R.F.center && R.F.center.lengthSq() > 0 ? R.F.center : null);
       // the camera stands OUTSIDE the body, on its own radial from the system centre, high: the body sits in front of its star
       var dir = new THREE.Vector3(0.15, 0.6, 0.78), dC = C ? p.distanceTo(C) : 0;
-      if (C && dC > 8) { dir.subVectors(p, C); dir.y = 0; if (dir.lengthSq() < 1) dir.set(0.15, 0, 0.78); dir.normalize().multiplyScalar(0.72); dir.y = ASP_SHOT.lift; }
+      var netB = isNetF(R.F);
+      if (C && dC > 8) { dir.subVectors(p, C); dir.y = 0; if (dir.lengthSq() < 1) dir.set(0.15, 0, 0.78); dir.normalize().multiplyScalar(0.72); dir.y = netB ? P1.aspNetLift : ASP_SHOT.lift; }
       dir.normalize();
       var r = R.role === 'planet' ? 80 : R.role === 'guest' ? 85 : 60, look = p.clone();
       if (C) { look.lerp(C, ASP_SHOT.lean); r = clamp(Math.max(r, dC * ASP_SHOT.rk), r, 260); }
-      var sh = fitShot(look, r, dir, 1.15); sh.follow = R; return sh;
+      var sh = fitShot(look, r, dir, netB ? P1.aspNetK : 1.15); sh.follow = R; return sh;
     }
     if (R && R.F && R.F.sys && UNI.frames[R.F.sys.id]) return sysShot(R.F.sys.id);
     var af = a.after && String(a.after).indexOf('asp:') !== 0 ? parseStop(a.after) : null;   // anchor not drawn here: the stop it follows
@@ -4989,6 +5189,7 @@
   function shockwave() {
     var sh = D.toShot || D.to, subj = D.toSubj || D.subject || { kind: 'over' };
     if (!sh || SC.active || TC.on) return;
+    arriveBump();                                          // the arrival payoff (+0.25 EV over one beat) with the ring
     ARR.t = 0; ARR.mesh.position.copy(sh.look);
     // the subject's own plane: a galaxy's disc, the network system's plane, else horizontal
     var gal = (subj.kind === 'host' || subj.kind === 'blk') && galaxies[subj.node];
@@ -5184,6 +5385,7 @@
     D.rollS = roll;
     if (roll) { _mv2.subVectors(camLook, camPos).normalize(); cam.up.set(0, 1, 0).applyAxisAngle(_mv2, roll); } else cam.up.set(0, 1, 0);
     cam.lookAt(camLook);
+    camRateQA(dt);
     // intrusion shake: a decaying, distance-relative jitter on the final camera pose only (camPos/camLook, the
     // director's own state, are untouched, so the shot settles back exactly where it was)
     if (shakeT > 0) {
@@ -5191,6 +5393,15 @@
       cam.position.x += Math.sin(st * 61) * sm; cam.position.y += Math.cos(st * 47) * sm * 0.7; cam.position.z += Math.sin(st * 53 + 1.3) * sm * 0.5;
     }
     sky.position.copy(camPos);
+  }
+  /* QA: the camera's angular velocity (deg/s of the view direction) - per leg and per hold, the max of each
+     1 s window, so the motion caps (legs <= 90 deg/s; the star field <= 48 px per 1/30 s at 1080p) can be read off the page */
+  var CAMQ = { prev: new THREE.Vector3(), has: false, cur: 0, win: [], t: 0, max: 0 }, _cq = new THREE.Vector3();
+  function camRateQA(dt) {
+    cam.getWorldDirection(_cq);
+    if (CAMQ.has && dt > 0) { var a = Math.acos(clamp(_cq.dot(CAMQ.prev), -1, 1)) * 180 / Math.PI / dt; if (a > CAMQ.cur) CAMQ.cur = a; }
+    CAMQ.prev.copy(_cq); CAMQ.has = true; CAMQ.t += dt;
+    if (CAMQ.t >= 1) { CAMQ.win.push(Math.round(CAMQ.cur * 10) / 10); if (CAMQ.win.length > 900) CAMQ.win.shift(); if (CAMQ.cur > CAMQ.max) CAMQ.max = CAMQ.cur; CAMQ.cur = 0; CAMQ.t = 0; }
   }
   // parked on a shot: the slow orbit sway, entered through a short eased settle from wherever
   // the camera actually is. The sync director used to hard-copy the hold shot into camPos the
@@ -5328,16 +5539,88 @@
   var EDGE_STOP = { key: 'edge', name: 'Cloudflare edge' }, AUDIENCE_STOP = { key: 'audience', name: 'Audience' };
   function freeStops() { return (WALL.stops.length ? WALL.stops : [{ key: 'over:0', name: 'OVERVIEW' }]).concat([EDGE_STOP, AUDIENCE_STOP]); }
   function enterFreeRoam() {
-    D.mode = 'free'; D.freeIdx = 0;
+    D.mode = 'free'; D.freeIdx = 0; SOLO.on = false;
     var stops = freeStops();
     freeGoto(stops[0].key, stops[0].name);
   }
+  /* ============================== SOLO tour (?bed=1) ==============================
+     The stream profile runs the wall's whole tour by itself while the wall is dark / stale: the wall's own stop list (the
+     last one it published - lightstate keeps it after the wall stops posting - else the copy kept in localStorage, else
+     the /api/tour aspects between two overviews), the wall's timing (netscene.js: every leg one bar, a stop two bars, an
+     overview or the stream ride three) on the 150 BPM grid. The schedule is ABSOLUTE: the first arrival is the grid's
+     anchor and every later departure / arrival is the previous one + whole bars, so a slow frame never stretches a stop and
+     the lap is identical at any frame rate. The pose is evaluated at the frame's own rAF timestamp, and an arrival lands
+     on the frame nearest its grid time (within half a frame: <= 8.3 ms at 60 fps). SOLO.log keeps [grid ms, frame ms, key]
+     per arrival for the beat test (NEXUS.SOLO). A tier-1 moment whose target is off screen inserts a one-bar cutaway as
+     the next leg (SOLO.cut, at most one per 30 s) - the grid is kept because the cutaway is whole bars too. */
+  var SOLO = { on: false, stops: [], idx: -1, phase: 'hold', tDep: 0, tArr: 0, tEnd: 0, n: 0, log: [], cut: null, cur: null, anchor: 0, sig: '' };
+  var FRAME_TS = 0, FRAME_IV = 16.67;    // the rAF timestamp of the frame being built, and the smoothed frame interval
+  function soloHoldS(st) { if (st && st.hold) return st.hold; var k = String((st && st.key) || ''), b = tourBar(); return (/^over/.test(k) || /^stream:/.test(k)) ? 3 * b : 2 * b; }
+  function soloStopList() {
+    var l = WALL.anyStops && WALL.anyStops.length ? WALL.anyStops : null;
+    if (!l) { try { var c = JSON.parse(localStorage.getItem('nxBedStops') || 'null'); if (c && c.length) l = c; } catch (e) { } }
+    if (!l) {
+      l = [{ key: 'over:0', name: 'Overview' }];
+      Object.keys(TOUR.aspects).forEach(function (k) { l.push({ key: k, name: String(TOUR.aspects[k].name || '') }); });
+      if (l.length > 1) l.push({ key: 'over:1', name: 'Overview' });
+    }
+    return l;
+  }
+  function enterSolo() {
+    var now = FRAME_TS || performance.now();
+    D.mode = 'solo'; D.pinStop = false; SOLO.on = true; SOLO.cut = null;
+    SOLO.stops = soloStopList();
+    var i = -1; for (var k = 0; k < SOLO.stops.length; k++) if (SOLO.stops[k].key === D.stopKey) i = k;
+    soloDepart(i + 1, now);
+    SOLO.anchor = SOLO.tArr;                                 // the beat grid: this first arrival + whole bars
+    var chip = $('sync'); if (chip) { chip.className = 'off'; chip.querySelector('span').textContent = 'solo tour'; }
+  }
+  function soloDepart(idx, tDep) {
+    var L = SOLO.stops; if (!L.length) return;
+    var st;
+    if (SOLO.cut) { st = SOLO.cut; SOLO.cut = null; }        // a moment's cutaway: one extra stop, then on to idx as planned
+    else { idx = ((idx % L.length) + L.length) % L.length; SOLO.idx = idx; st = L[idx]; }
+    var bar = tourBar() * 1000;
+    SOLO.cur = st; SOLO.phase = 'travel'; SOLO.tDep = tDep; SOLO.tArr = tDep + bar; SOLO.tEnd = SOLO.tArr + soloHoldS(st) * 1000;
+    var subj = st.subj || parseStop(st.key), sh = st.shot || shotFor(subj), n = D.freeN = (D.freeN || 0) + 1;
+    var mv = pickMove(D.subject, subj, n); if (mv === 'slingshot') mv = 'orbit';      // no slingshot / roll moves
+    D.nextMove = mv; D.nextDir = (n >> 1) % 2 ? -1 : 1; D.lastMove = mv;
+    beginTravel(sh, subj, needsHub(camLook, sh.look) ? overviewShot() : null);
+    D.t = 0; D.stopKey = st.key;
+    if (!THREAT.capHold) setCaption(wallName(st.name, st.key), subFor(subj));
+  }
+  function directorSoloTick(dt) {
+    var now = FRAME_TS || performance.now(), half = FRAME_IV * 0.5;
+    if (D.to) trackShot(D.to);
+    if (SOLO.phase === 'travel') {
+      var raw = clamp((now - SOLO.tDep) / Math.max(1, SOLO.tArr - SOLO.tDep), 0, 1);
+      if (now >= SOLO.tArr - half) raw = 1;                  // the frame nearest the grid time shows the arrival
+      travelLerp(D.from, D.to, raw, D.leg); travelSubjectTick(raw); D.t = raw;
+      if (raw >= 1) {
+        SOLO.phase = 'hold'; SOLO.n++; beginHold(D.to); D.settleT = 1;
+        SOLO.log.push([Math.round(SOLO.tArr * 10) / 10, Math.round(now * 10) / 10, D.stopKey]); if (SOLO.log.length > 600) SOLO.log.shift();
+        shockwave();
+        if (MOM && MOM.onArrive) MOM.onArrive();
+      }
+    } else {
+      overviewTrack(dt); holdPose(D.to, dt);
+      if (now >= SOLO.tEnd - half) {
+        var curKey = SOLO.cur && !SOLO.cur.subj ? SOLO.cur.key : null;
+        SOLO.stops = soloStopList();
+        var i = SOLO.idx; if (curKey) for (var k = 0; k < SOLO.stops.length; k++) if (SOLO.stops[k].key === curKey) i = k;
+        soloDepart(SOLO.cut ? i : i + 1, SOLO.tEnd);         // scheduled, not observed: the leg starts at exactly tEnd
+        if (SOLO.cur && SOLO.cur.subj) SOLO.idx = i;         // after a cutaway the tour continues where it was heading
+      }
+    }
+    applyCam(dt);
+  }
+  function enterIdleDirector() { if (BED && !D.pinFree) { if (D.mode !== 'solo') enterSolo(); } else if (D.mode !== 'free') enterFreeRoam(); }
   addEventListener('keydown', function (e) { if (e.key === ' ') { D.mode = 'free'; D.hold = 999; } });
 
   /* wall sync v2: SSE stream of /api/lightstate (falls back to 1 Hz polling) drives the
      director in lockstep — travel legs ease with the wall's own prog, re-anchored on
      every update so motion stays smooth between the wall's ~5 Hz ticks. */
-  var WALL = { stops: [], lastKey: '', lastBeat: -1, lastTs: 0, shot: '', story: '' };
+  var WALL = { stops: [], anyStops: null, stopsSig: '', lastKey: '', lastBeat: -1, lastTs: 0, shot: '', story: '', phase: '', fresh: false };
   /* the wall's `story` (final text, <= 64 chars) is mirrored as ONE centred line
      above the caption, cross-faded 380 ms like the caption; `shot` (wide|core|planet|stream|edge) is the wall's shot family,
      a hint for the aspect shots. Both optional: absent (an older wall / sanitizer) = no story line, unknown family. */
@@ -5358,8 +5641,22 @@
     if (WALL.qaOnly && !(s && s.qa)) return;                // QA injection owns the director (NEXUS.wallState)
     var fresh = s && s.ts && (Date.now() / 1000 - s.ts) < 20;
     if (s && s.ts) WALL.lastTs = s.ts;
+    /* the stop list and the beat grid are kept from ANY packet, fresh or stale - the bed profile's solo tour runs
+       the wall's own list while the wall is dark (lightstate keeps the last list it posted) */
+    if (s && s.stops && s.stops.length) {
+      var sg = s.stops.length + '|' + s.stops[0].key + '|' + s.stops[s.stops.length - 1].key;
+      if (sg !== WALL.stopsSig) { WALL.stopsSig = sg; WALL.anyStops = s.stops; if (BED) { try { localStorage.setItem('nxBedStops', JSON.stringify(s.stops.slice(0, 64))); } catch (e) { } } }
+    }
+    if (s && typeof s.bpm === 'number' && s.bpm >= 70 && s.bpm <= 200) TOUR_BPM = s.bpm;
+    WALL.phase = s && fresh ? String(s.phase || '') : '';
+    if (s && fresh && (s.phase === 'wake' || s.phase === 'dark')) darkWallPhase(s);      // the wall's wake t0 (kiosk TV)
+    if (s && fresh && s.moment) momFromLight(s.moment);                                  // play in step with the wall
+    // while this screen is dark nothing below runs (no DOM writes, no camera): the latest packet is applied at the wake
+    if (NB_DARK.state === 'dark' || NB_DARK.state === 'deep') { WALL.pend = s; return; }
+    var dark = s && s.phase === 'dark';
+    WALL.fresh = !!fresh && !s.manual && !dark;
     WALL.shot = fresh && typeof s.shot === 'string' && SHOT_FAM[s.shot] ? s.shot : '';
-    WALL.story = fresh && !s.manual && typeof s.story === 'string' ? s.story : '';
+    WALL.story = fresh && !s.manual && s.phase !== 'dark' && typeof s.story === 'string' ? s.story : '';   // a dark wall has no line
     setStory(WALL.story);
     if (fresh && s.rgb) document.documentElement.style.setProperty('--wall', 'rgb(' + s.rgb.join(',') + ')');
     if (fresh && s.stops && s.stops.length) WALL.stops = s.stops;
@@ -5367,12 +5664,13 @@
     var chip = $('sync');
     if (SC.active) return;                                    // showcase owns the camera; still track wall state above so resuming is instant
     if (TC.on) return;                                        // so does an intrusion cut (5 s); endThreatCut() forces a re-anchor when it ends
-    if (!fresh || s.manual || D.pinFree) {
-      if (D.mode !== 'free') enterFreeRoam();
-      chip.className = 'off'; chip.querySelector('span').textContent = (fresh && s.manual) ? 'wall manual' : 'free roam';
-      setStory('');
+    if (!fresh || s.manual || D.pinFree || dark) {
+      enterIdleDirector();
+      chip.className = 'off'; chip.querySelector('span').textContent = (fresh && s.manual) ? 'wall manual' : D.mode === 'solo' ? 'solo tour' : 'free roam';
+      if (!MOM.storyUntil) setStory('');                     // a moment's own line (solo / free) runs out on its own
       return;
     }
+    SOLO.on = false;
     D.mode = 'sync'; D.stopKey = s.phase === 'travel' && s.to ? s.to : s.stop; if (s.hold_s) D.holdS = +s.hold_s;
     chip.className = 'on'; chip.querySelector('span').textContent = s.stop_name || s.stop || '';
     // caption/sub always reflect the latest server state (cheap, two textContent writes) —
@@ -5442,7 +5740,7 @@
      next packet puts us straight back in sync via applyWallState. */
   setInterval(function () {
     try {
-      if (SC.active || TC.on) return;                 // showcase / cut own the camera
+      if (SC.active || TC.on || !live()) return;      // showcase / threat cut own the camera; nothing runs while dark
       if (!WALL.lastTs) return;
       var age = Date.now() / 1000 - WALL.lastTs;
       if (age < 20) return;
@@ -5454,9 +5752,9 @@
          2 s and it is the only path back. */
       pollLightstate();
       if (age > 35 && D.mode === 'sync') {            // grace, so a brief hiccup does not flick the camera
-        enterFreeRoam(); setStory('');
+        WALL.fresh = false; enterIdleDirector(); setStory('');
         var c = $('sync');
-        if (c) { c.className = 'off'; c.querySelector('span').textContent = 'wall silent'; }
+        if (c) { c.className = 'off'; c.querySelector('span').textContent = D.mode === 'solo' ? 'solo tour' : 'wall silent'; }
       }
     } catch (e) { }
   }, 2000);
@@ -5576,8 +5874,8 @@
     var L = SL.L, u = 0.06 + 0.5 * smooth(e), tA = SL.rev ? 1 - u : u, tB = SL.rev ? Math.max(0, tA - 0.03) : Math.min(1, tA + 0.03);
     bezAt(L, tA, _sr); bezAt(L, tB, _sq); _st.subVectors(_sq, _sr); if (_st.lengthSq() < 1e-6) _st.subVectors(L.p3, L.p0); _st.normalize();
     _ss.crossVectors(_st, _UP); if (_ss.lengthSq() < 1e-6) _ss.set(1, 0, 0); _ss.normalize();
-    var back = clamp(L.len * 0.14, 70, 170), tL = SL.rev ? Math.max(0, tA - 0.24) : Math.min(1, tA + 0.24);
-    return { pos: _sr.clone().addScaledVector(_st, -back).addScaledVector(_UP, back * 0.5).addScaledVector(_ss, back * 0.3), look: bezAt(L, tL, new THREE.Vector3()), stream: true };
+    var back = clamp(L.len * 0.14, 70, 170) * P1.strBack, tL = SL.rev ? Math.max(0, tA - P1.strLook) : Math.min(1, tA + P1.strLook);
+    return { pos: _sr.clone().addScaledVector(_st, -back).addScaledVector(_UP, back * P1.strUp).addScaledVector(_ss, back * 0.3), look: bezAt(L, tL, new THREE.Vector3()), stream: true };
   }
   // the busiest measured link (not the core's WAN, which the Internet landmark carries) as three camera waypoints along its lane
   function showcaseArc() {
@@ -5702,6 +6000,7 @@
   var audPend = null;   // {cc, t}: in sync mode the cut waits for a hold window (see audTickCut), like the event cutaways
   function viewerArrived(s) {
     var now = performance.now();
+    if (!momLegacy()) return;                              // a visitor is a moment (comet), not a cut
     if (now - audLastCut < AUD_CUT_GAP || SC.active || (TC.on && TC.kind === 'threat') || (THREAT.capHold && THREAT.capCls === 'nx-threat')) return;
     audLastCut = now;
     if (D.mode === 'sync') { audPend = { cc: s.cc, t: now }; return; }
@@ -5790,6 +6089,7 @@
   }
   function evcTick(nowMs) {
     if (!EVC.pend) return;
+    if (!momLegacy() && !EVC.force) { EVC.pend = null; return; }   // device / outage events arrive as moments
     if (nowMs - EVC.pendT > EVC.TTL) { EVC.pend = null; return; }
     if (!BOOT.revealed || SC.active || TC.on || THREAT.capHold) return;
     if (!EVC.force && (nowMs - EVC.last < EVC.GAP || nowMs - audLastCut < 30000)) return;
@@ -5820,12 +6120,16 @@
     // the way back: a 5 s threat cut snaps back fast; the audience beat glides home over ~2.4 s (a clean exit, not a jump)
     var back = TC.kind === 'threat' ? 1.2 : 2.4; TC.follow = null;
     if (D.mode === 'sync') { D.inTravel = false; D.arrived = false; if (D.toShot) { beginHold(D.toShot); D.settleDur = back; } WALL.lastKey = ''; pollLightstate(); }
+    else if (D.mode === 'solo') {                         // the solo schedule ran on in absolute time: rejoin it where it is
+      if (SOLO.phase === 'hold' && D.to) { beginHold(D.to); D.settleDur = back; }
+      else if (D.to) { D.from.pos.copy(camPos); D.from.look.copy(camLook); legSetup(D.leg, D.from, D.to, null, 0.35); }
+    }
     else if (D.to) { D.from.pos.copy(camPos); D.from.look.copy(camLook); legSetup(D.leg, D.from, D.to, null, 0.35); D.t = 0; D.dur = back; D.pendingSubj = null; }
   }
   // the hit: shield flash + red shockwave (as before) plus a bloom kick and a short camera shake, both decaying over
   // ~0.6 s (hitKick feeds bloom.strength in the loop, shakeT the jitter in applyCam) - an impact, not a colour change
   var hitKick = 0, shakeT = 0;
-  function threatArrive() { THREAT.flashT = 1.3; THREAT.waveT = 0; hitKick = 1; shakeT = 0.6; }
+  function threatArrive() { THREAT.flashT = 1.3; THREAT.waveT = 0; hitKick = 1; shakeT = 0; }   // no camera shake
   function threat(e) {
     if (!e) return; THREAT.last = e;
     if (e.src === 'secmon') {
@@ -5841,6 +6145,7 @@
     cv.v0.copy(_local); cv.v3.copy(SUN); cv.v1.copy(_local).lerp(SUN, 0.3); cv.v1.y += 70; cv.v2.copy(SUN).lerp(_local, 0.3); cv.v2.y += 50;
     cometSpawn('th' + ci, 0); cometSpawn('th' + ci, -0.025); cometSpawn('th' + ci, -0.05); cometSpawn('th' + ci, -0.075);
     var as = shortAS(e.as_name, ''), parts = [e.cc, as !== '?' ? as : '', e.title, e.events ? plural(+e.events, 'event') : ''].filter(function (x) { return !!x; });
+    if (!momLegacy()) return;                              // the ban is a moment (beacon + ring); the comets stay
     threatCaption('Intrusion blocked', parts.join(' · '));
     beginThreatCut();
   }
@@ -5861,7 +6166,7 @@
      6 per host - /api/threats/stream as the 6th was verified on the TV to wedge navigation (see STREAMS above)
      and would starve every fetch poll of a socket. A 5 s poll comparing `seq` costs one short request. */
   var threatPoll = null;
-  function pollThreats() { fetch('/api/threats', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(threatFrame).catch(function () { }); }
+  function pollThreats() { if (!live()) return; fetch('/api/threats', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(threatFrame).catch(function () { }); }
   if (!NXF.nothreat) { pollThreats(); threatPoll = setInterval(pollThreats, 5000); }
 
   /* ============================== data ============================== */
@@ -5878,6 +6183,7 @@
     flushLabelMeasure();
   }
   function pollAll() {
+    if (!live()) return;                                 // every HUD poll pauses while the screen is dark
     fetch('/api/all', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (d) {
       var t0 = performance.now(); BOOT.all = true; S.lastAll = Date.now();
       S.tele = d.telemetry || null; S.guests = d.guests || []; S.nodes = d.nodes || []; S.pools = d.pools || []; S.storage = d.storage || []; S.zbx = d.zabbix || {}; S.unifi = d.unifi || {};
@@ -5920,6 +6226,7 @@
     }).catch(function () { BOOT.topo = true; });
   }
   function pollShowtime() {
+    if (!live()) return;
     fetch('/api/showtime', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (d) { S.showtime = d; hud(); }).catch(function () { });
     fetch('/api/gpu').then(function (r) { return r.json(); }).then(function (j) { S.gpus = (j && j.gpus) || []; hud(); }).catch(function () { });
   }
@@ -5948,6 +6255,16 @@
   }
   function gpuName(n) { return String(n || '').replace(/NVIDIA\s+/i, '').replace(/GeForce\s+/i, ''); }
   function tb(b) { return (b / 1099511627776).toFixed(1); }
+  /* a CrowdSec scenario id as one or two plain words, 11 characters at most ("crowdsecurity/http-crawl-non_statics" ->
+     "crawler"): with "22 min ago · MX" in front of it that is what the row holds */
+  var ATTACK_KINDS = [[/crawl/, 'crawler'], [/backdoor/, 'backdoor'], [/admin/, 'admin probe'], [/wordpress|wp-/, 'WordPress'], [/ssh/, 'SSH logins'],
+    [/-bf|brute/, 'brute force'], [/sensitive|path-trav|lfi/, 'file probe'], [/sqli/, 'SQL probe'], [/xss/, 'XSS probe'], [/user-agent|bad-ua/, 'bad client'],
+    [/cve|vpatch|exploit|log4j|rce/, 'exploit'], [/open-proxy/, 'proxy probe'], [/scan/, 'scan'], [/prob/, 'probing'], [/dos|flood/, 'flood']];
+  function attackKind(sc) {
+    sc = String(sc || '').toLowerCase().replace(/^[^\/]*\//, '');
+    for (var i = 0; i < ATTACK_KINDS.length; i++) if (ATTACK_KINDS[i][0].test(sc)) return ATTACK_KINDS[i][1];
+    return clip(sc.replace(/^http-/, '').replace(/[-_]+/g, ' '), 11);
+  }
   function relAgo(sec) { sec = Math.max(0, sec); return sec < 3600 ? Math.round(sec / 60) + ' min ago' : sec < 86400 ? Math.round(sec / 3600) + ' h ago' : Math.round(sec / 86400) + ' d ago'; }
   /* backups: the backend's authoritative /api/all `backups` block (pbs_exporter, the same one the wall reads), not the
      Prometheus pbs_vms/pbs_stale telemetry, which counts differently (it said "8 stale of 111" while PBS had 103 / 110
@@ -6030,7 +6347,10 @@
         if (secF('Attacks 24h')) rows.push(hRow('Attacks', secF('Attacks 24h') + unit(' / 24 h')));
         else rows.push(hRow('Attacks', Ecs.up ? num(Ecs.alerts_24h) + unit(' / 24 h') : num(T.cs_alerts_h) + unit(' / h')));
         var La = null; (Ecs.top_attackers || []).forEach(function (a) { if (a && a.ts && (!La || a.ts > La.ts)) La = a; });
-        if (La) rows.push(hRow('Last attack', relAgo(Date.now() / 1000 - La.ts) + ' · ' + esc(La.cn || '??') + ' · ' + esc(String(La.scenario || '').replace(/^crowdsecurity\//, ''))));
+        /* "6 h ago · MX · http-..." was cut off by the row. The raw CrowdSec scenario id becomes a short kind
+           (attackKind) in the small unit style, and this one row lets its key shrink to its text (.r.fit) - the panel
+           keeps its width */
+        if (La) rows.push(hRow('Last attack', relAgo(Date.now() / 1000 - La.ts) + (La.cn ? ' · ' + esc(La.cn) : '') + (attackKind(La.scenario) ? unit(' · ' + esc(attackKind(La.scenario))) : ''), 'fit'));
         if (secF('Banned IPs')) rows.push(hRow('Banned IPs', secF('Banned IPs')));
         else if (Ecs.up) rows.push(hRow('Banned IPs', num(Ecs.banned)));
         rows.push(hRow('Flow export', num(T.flows_fps, 1) + unit(' flows/s')));
@@ -6138,9 +6458,26 @@
     var list = probList(), html, cls;
     if (!list.length) { html = '<span class="p ok"><i></i>All systems normal</span>'; cls = 'calm'; }
     else {
-      html = list.slice(0, 3).map(function (p) { return '<span class="p ' + p.cls + '"><i></i>' + esc(p.host) + ' · ' + esc(p.text) + '</span>'; }).join('')
-        + (list.length > 3 ? '<span class="more">+' + (list.length - 3) + ' more</span>' : '');
-      cls = list[0].cls === 'crit' ? 'crit' : 'calm';
+      /* the chip read "+20 more" for good. The same problem on several hosts is now ONE entry ("No ping
+         response · 2 hosts"; a single host keeps "host · text"), the three worst distinct entries show (the list is
+         already outages, then warnings, then lab), and what is left is counted in hosts by its real class in the Estate
+         panel's words ("+12 warnings · 6 lab") - nothing is dropped, and the red outline only stays while one of the
+         entries actually on the chip is an outage. */
+      var gs = [], gby = {}, rest = { crit: 0, warn: 0, lab: 0 }, more = [];
+      list.forEach(function (p) {
+        var gk = p.cls + '|' + String(p.text).toLowerCase(), g = gby[gk];
+        if (!g) { g = gby[gk] = { cls: p.cls, text: p.text, host: p.host, n: 0 }; gs.push(g); }
+        g.n++;
+      });
+      gs.slice(3).forEach(function (g) { rest[g.cls] += g.n; });
+      if (rest.crit) more.push(rest.crit + (rest.crit === 1 ? ' outage' : ' outages'));
+      if (rest.warn) more.push(rest.warn + (rest.warn === 1 ? ' warning' : ' warnings'));
+      if (rest.lab) more.push(rest.lab + ' lab');
+      html = gs.slice(0, 3).map(function (g) {
+        var tx = String(g.text);
+        return '<span class="p ' + g.cls + '"><i></i>' + (g.n > 1 ? esc(tx.charAt(0).toUpperCase() + tx.slice(1)) + ' · ' + g.n + ' hosts' : esc(g.host) + ' · ' + esc(tx)) + '</span>';
+      }).join('') + (more.length ? '<span class="more">+' + more.join(' · ') + '</span>' : '');
+      cls = gs[0].cls === 'crit' ? 'crit' : 'calm';
     }
     if (html === ALERT.html && cls === ALERT.cls) return;
     var el = $('alert'), first = !ALERT.html;
@@ -6194,7 +6531,7 @@
     var st = document.body.classList.contains('st-alert'); if (st !== HUD1.st) { HUD1.st = st; alertRefresh(); }
     var ov = LABEL.mode === 'over' && !SC.active; if (ov !== HUD1.over) { HUD1.over = ov; document.body.classList.toggle('nx-over', ov); }
     // free roam writes its caption once per stop: keep the live sub-line current (it read "0 / 0 services" until the next stop)
-    if (D.mode === 'free' && !SC.active && !TC.on && !THREAT.capHold && CAP_CUR && D.subject) setCaption(CAP_CUR, subFor(D.subject));
+    if ((D.mode === 'free' || D.mode === 'solo') && !SC.active && !TC.on && !THREAT.capHold && CAP_CUR && D.subject) setCaption(CAP_CUR, subFor(D.subject));
   }
   function cardTick(dt) {
     CARDS.t += dt; CARDS.tR += dt;
@@ -6210,30 +6547,353 @@
        not an event - so the camera saw ring after ring, red, competing with the one arrival accent per stop. The
        severity still shows: a harder core breath. Real intrusions keep their own visual (threat cut, shield ring). */
     sse('/api/pulse/stream', function (ev) {
+      if (!live()) return;                                 // the beat is not re-broadcast to a dark page
       try { var d = JSON.parse(ev.data); beatSev = d.sev || 0; beat = beatSev >= 3 ? 0.7 : 0.45; } catch (e) { }
       // the page's only pulse socket: showtime.js (NB_PULSE_SHARED, set in nexus.html) listens to this re-broadcast
       try { window.dispatchEvent(new CustomEvent('nb:pulse', { detail: ev.data })); } catch (e) { }
     });
   })();
 
+  /* ============================== grade hooks, v3 assets, moments, OLED care ============================== */
+  /* ---- grade hooks (gradePass.render -> gradeFrame, once per drawn frame): the arrival payoff, the dither offset, the wake
+     reveal (wakeGrade), the test frame counter. The TV's arrival gets the wall's payoff - a one-beat exposure
+     bump of +0.25 EV easing out over 0.4 s - so an arrival is something a phone sees (baseline TV arrival swing 1.6 levels). */
+  var GR2 = { bumpAt: -9, frame: 0, arrivals: 0 };
+  if (FC) document.body.classList.add('nx-fc');           // nexus.html keeps the vignette scrim and labels off the counter's corner
+  if (BED) document.body.classList.add('nx-bed');
+  var ARRIVE_EV = 0.25, ARRIVE_S = 0.4;
+  function arriveBump() { GR2.bumpAt = SIM_T; GR2.arrivals++; }
+  function gradeFrame(u) {
+    GR2.frame++;
+    var ae = SIM_T - GR2.bumpAt, b = 0; if (ae >= 0 && ae < ARRIVE_S) { var q = 1 - ae / ARRIVE_S; b = q * q; }
+    u.uExp.value = GRADE.exp * Math.pow(2, ARRIVE_EV * b);
+    if (u.uBN.value) u.uBNOff.value.set((GR2.frame * 47) % 128, (GR2.frame * 89) % 128);   // blue noise moves every frame
+    u.uAspect.value = viewW() / Math.max(1, viewH());
+    wakeGrade(u);
+    if (FC) { u.uFcOn.value = 1; u.uFc.value = GR2.frame & 65535; u.uFcCell.value = 8 * U_PR.value; }
+  }
+  /* ---- v3 assets: read from the shared galaxy2 manifest's `v3` block, loaded after the reveal (never on the
+     boot gate). The TV takes the _2k flipbooks (+64 MiB), LITE the _1k ones. No v3 key = today's behaviour: no moment sprite,
+     the hash dither, the procedural reveal mask and a plain PSF flash. */
+  var WFX = { lod: LITE ? '1k' : '2k', fx: {}, flash: null, bn: false, rev: false, asked: false };
+  /* loaded behind the boot veil (counted in BOOT.inflight like every first-view asset): the 2k atlases are 4-16 MiB uploads
+     each, and an upload on a visible frame is a long frame (tvperfB1/B2: 66-100 ms frames after the reveal) */
+  setTimeout(function () { v3Load(); }, 0);
+  function v3Load() {
+    if (WFX.asked || !G2MAN) return; WFX.asked = true;
+    G2MAN.then(function (m) {
+      var v = m && m.v3 && m.v3.fx; if (!v) return;
+      function tex(file, nearest, cb) {
+        TEXL.load('/static/assets/galaxy2/' + file, function (t) {
+          t.generateMipmaps = false; t.minFilter = t.magFilter = nearest ? THREE.NearestFilter : THREE.LinearFilter; t.anisotropy = 1;
+          if (nearest) t.wrapS = t.wrapT = THREE.RepeatWrapping;
+          cb(t);
+        }, undefined, function () { console.warn('nexus: v3 asset failed', file); });
+      }
+      if (v.bluenoise && v.bluenoise.file) tex(v.bluenoise.file, true, function (t) { gradePass.uniforms.tBN.value = t; gradePass.uniforms.uBN.value = 1; WFX.bn = true; });
+      if (PRESENCE_PAGE && v.reveal && v.reveal.file) tex(v.reveal.file, false, function (t) { gradePass.uniforms.tRev.value = t; gradePass.uniforms.uRevTex.value = 1; WFX.rev = true; });
+      ['supernova', 'flare', 'comet', 'shockwave', 'warp', 'ignition'].forEach(function (k) {
+        var e = v[k], l = e && e.lods && (e.lods[WFX.lod] || e.lods['1k']); if (!l || !l.file || !e.cols || !e.rows) return;
+        tex(l.file, false, function (t) {
+          var pb = String(e.playback || ''), fps = parseFloat(pb) || 24;
+          WFX.fx[k] = { tex: t, cols: e.cols, rows: e.rows, frames: e.frames || e.cols * e.rows, fps: fps, loop: /loop/.test(pb),
+                        aspect: (l.px && l.px[0] && l.px[1]) ? (l.px[0] / e.cols) / (l.px[1] / e.rows) : 1 };
+          if (k === 'supernova' && PRESENCE_PAGE) WFX.flash = WFX.fx[k];
+        });
+      });
+    });
+  }
+
+  /* ---- moments on the TV ----
+     Sources, in order: (1) lightstate `moment` while the wall is fresh - the TV plays the SAME id at the wall's t0, so the
+     two screens start together (the wall decides when, including its replay at the wake and its cutaways); the target comes
+     from our copy of /api/moments (fetched once for an unknown id). (2) The moments stream while the wall is stale (opened only
+     then: Chrome's 6 sockets per host, see STREAMS). (3) GET /api/moments every 10 s on the pages that are not in the wall's
+     room (the stream profile, LITE, remote): the stream is silent while the room is empty, so new ids from `recent` / `replay`
+     play here with the moment rate limits applied client-side (tier 1 >= 12 s apart, tier 2 >= 20 s and >= 6 s after a tier 1,
+     6 per 5 min, tier 3 one per 2 s per system). Nothing is ever synthesised: every sprite is one moment id.
+     Drawing: 3 pooled additive billboards (one ShaderMaterial each, the flipbook cell picked per frame; created once,
+     never per moment). Size from the tier: tier 1 0.12-0.22 of the frame height, tier 2 <= 0.06, tier 3 <= 0.01. Placement
+     on the target body / system / lane / country star; not in frame: tier 1 gets a one-bar cutaway in the solo tour (max one
+     per 30 s) or an event cut in free roam, tier 2 waits for the next visit (60 s) and is then dropped, tier 3 is dropped. */
+  var MOM_VIS = {   // kind -> [flipbook, frame-height fraction, tint rgb, tint amount (<= 0.35), placement]
+    alert: ['supernova', 0.22, null, 0, 'burst'], warn: ['flare', 0.17, null, 0, 'limb'], ban: ['shockwave', 0.12, [1, 0.3, 0.28], 0.35, 'burst'],
+    visitor: ['comet', 0.06, null, 0, 'comet'], backup: ['shockwave', 0.16, [0.45, 1, 0.6], 0.3, 'burst'], recover: ['shockwave', 0.12, [0.45, 1, 0.6], 0.3, 'burst'],
+    spike: ['warp', 0.05, null, 0, 'lane'], device: ['ignition', 0.16, null, 0, 'burst'], storm: ['supernova', 0.2, [1, 0.35, 0.3], 0.3, 'burst'],
+    ping: ['spark', 0.009, null, 0, 'burst']
+  };
+  var MOM_RED = [1, 0.3, 0.28];
+  var MOM = { pool: [], q: [], byId: {}, played: {}, seen: {}, live: false, lastOk: 0, firstPoll: true, sock: null, lastT1: -1e9, lastT2: -1e9,
+              hist: [], lastCut: -1e9, sys3: {}, log: [], storyUntil: 0, fetchAt: 0, started: 0, dropped: 0, peak: 0 };
+  (function () {
+    for (var i = 0; i < 3; i++) {
+      var mat = new THREE.ShaderMaterial({
+        uniforms: { map: { value: TEX_PSF }, cell: { value: new THREE.Vector4(0, 0, 1, 1) }, op: { value: 0 }, tint: { value: new THREE.Color(1, 1, 1) }, tintK: { value: 0 }, gain: { value: 1.5 } },
+        vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+        fragmentShader: 'uniform sampler2D map; uniform vec4 cell; uniform float op, tintK, gain; uniform vec3 tint; varying vec2 vUv;\n' +
+          'void main(){ vec4 t = texture2D(map, (cell.xy + vUv) / cell.zw); vec3 c = t.rgb * t.a; float l = dot(c, vec3(0.2126, 0.7152, 0.0722));\n' +
+          '  c = mix(c, l * tint * 1.3, tintK); gl_FragColor = vec4(c * op * gain, 1.0); }',
+        transparent: true, depthTest: false, depthWrite: false, blending: THREE.AdditiveBlending
+      });
+      var me = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat); me.visible = false; me.frustumCulled = false; me.renderOrder = 30; scene.add(me);
+      MOM.pool.push({ mesh: me, it: null });
+    }
+  })();
+  function momRemember(m) { if (m && m.id) MOM.byId[m.id] = m; }
+  function momAgeText(m) {
+    var a = Math.max(0, +m.age_s || (m.t ? Date.now() / 1000 - m.t : 0)), t = String(m.text || '');
+    if (!t) return '';
+    var w = a < 3600 ? Math.max(1, Math.round(a / 60)) + ' min ago' : Math.round(a / 3600) + ' h ago';
+    var s = w + ' · ' + t; if (s.length <= 48) return s;
+    s = w.replace(' min ago', 'm ago').replace(' h ago', 'h ago') + ' · ' + t; return s.length <= 48 ? s : t.slice(0, 48);
+  }
+  function momGate(it, now) {                                // moment rate limits, client side (poll / stream paths only)
+    var m = it.m, t = +m.tier || 2;
+    if (t === 3) { var k = (m.target && m.target.sys) || '_'; if (now - (MOM.sys3[k] || -1e9) < 2000) return false; MOM.sys3[k] = now; return true; }
+    while (MOM.hist.length && now - MOM.hist[0] > 300000) MOM.hist.shift();
+    if (MOM.hist.length >= 6) return false;
+    if (t === 1) return now - MOM.lastT1 >= 12000;
+    return now - MOM.lastT2 >= 20000 && now - MOM.lastT1 >= 6000;
+  }
+  function momEnqueue(m, src, o) {
+    if (!m || !m.id || !MOM_VIS[m.kind]) return;
+    if (MOM.played[m.id] && src !== 'light') return;
+    MOM.played[m.id] = 1;
+    var now = performance.now(), t = +m.tier || 2;
+    var it = { m: m, src: src, at: now, notBefore: (o && o.notBefore) || now, startAt: (o && o.startAt) || 0, dur: (o && o.dur) || 0,
+               ttl: t === 1 ? 120000 : t === 2 ? 60000 : 2500, gate: src !== 'light' && src !== 'replay', story: (o && o.story) || '' };
+    MOM.q.push(it);
+    MOM.q.sort(function (a, b) { return (+a.m.tier || 2) - (+b.m.tier || 2) || (+b.m.sev || 0) - (+a.m.sev || 0) || a.at - b.at; });
+    if (MOM.q.length > 24) { MOM.q.length = 24; MOM.dropped++; }
+  }
+  // lightstate v14 `moment` (fresh wall): play the same id at the wall's own start time
+  function momFromLight(lm) {
+    if (!lm || !lm.id || !live() || MOM.played[lm.id]) return;
+    var now = performance.now(), startAt = lm.t0 ? now + (lm.t0 * 1000 - Date.now()) : now, dur = (+lm.dur || 0) * 1000;
+    if (dur && now - startAt > dur) { MOM.played[lm.id] = 1; return; }                        // already over
+    var m = MOM.byId[lm.id] || { id: lm.id, kind: lm.kind, tier: lm.tier, target: null, _light: lm };
+    if (!MOM.byId[lm.id]) momFetch(true);
+    momEnqueue(m, 'light', { startAt: startAt, dur: dur });
+  }
+  function momFetch(soon) {
+    var now = performance.now(); if (now - MOM.fetchAt < (soon ? 1500 : 5000)) return; MOM.fetchAt = now;
+    fetch('/api/moments', { cache: 'no-store' }).then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); }).then(function (d) {
+      MOM.live = true; MOM.lastOk = Date.now();
+      var all = [].concat(d.recent || [], d.replay || []);
+      all.forEach(momRemember);
+      MOM.q.forEach(function (it) { if (it.m && !it.m.target && MOM.byId[it.m.id] && MOM.byId[it.m.id] !== it.m) it.m = MOM.byId[it.m.id]; });
+      MOM.lastDoc = d;
+      if (!PRESENCE_PAGE && !WALL.fresh) {                   // the bed / LITE / remote: the buffer is the feed
+        all.forEach(function (m) {
+          if (!m || !m.id || MOM.seen[m.id]) return; MOM.seen[m.id] = 1;
+          if (MOM.firstPoll) return;                         // what happened before the page opened is not news
+          if ((+m.age_s || 0) > 600) return;
+          momEnqueue(m, 'poll', { story: (+m.age_s || 0) > 90 ? momAgeText(m) : String(m.text || '') });
+        });
+        MOM.firstPoll = false;
+      }
+    }).catch(function () { if (Date.now() - MOM.lastOk > 120000) MOM.live = false; });
+  }
+  setInterval(function () { if (live()) momFetch(false); }, PRESENCE_PAGE ? 30000 : 10000);
+  setTimeout(function () { momFetch(false); }, 2500);
+  // the moments stream: only while this page has no fresh wall to follow (and is awake); closed again once the wall is back
+  setInterval(function () {
+    var want = live() && !WALL.fresh && BOOT.revealed && PRESENCE_PAGE && typeof EventSource === 'function';
+    if (want && !MOM.sock) {
+      try {
+        MOM.sock = new EventSource('/api/moments/stream'); STREAMS.push(MOM.sock);
+        MOM.sock.onmessage = function (ev) { try { var m = JSON.parse(ev.data); if (m && m.id) { momRemember(m); MOM.live = true; MOM.lastOk = Date.now(); if (!WALL.fresh) momEnqueue(m, 'sse', { story: m.replay ? momAgeText(m) : String(m.text || '') }); } } catch (e) { } };
+      } catch (e) { MOM.sock = null; }
+    } else if (!want && MOM.sock) { try { MOM.sock.close(); } catch (e) { } var i = STREAMS.indexOf(MOM.sock); if (i >= 0) STREAMS.splice(i, 1); MOM.sock = null; }
+  }, 1000);
+  // wake on a TV without a fresh wall: up to 4 replay moments, highest priority first, one bar each, "12 min ago · ..."
+  MOM.afterWake = function () {
+    if (WALL.fresh) return;
+    fetch('/api/moments', { cache: 'no-store' }).then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); }).then(function (d) {
+      MOM.live = true; MOM.lastOk = Date.now();
+      var rp = (d.replay || []).filter(function (m) { return m && m.id && MOM_VIS[m.kind] && (+m.tier || 2) < 3; });
+      rp.forEach(momRemember);
+      rp.sort(function (a, b) { return (+a.tier || 2) - (+b.tier || 2) || (+b.sev || 0) - (+a.sev || 0) || (+b.t || 0) - (+a.t || 0); });
+      var bar = tourBar() * 1000, now = performance.now();
+      rp.slice(0, 4).forEach(function (m, i) { MOM.played[m.id] = 0; momEnqueue(m, 'replay', { notBefore: now + i * bar, story: momAgeText(m) }); });
+    }).catch(function () { });
+  };
+  MOM.onArrive = function () { MOM.q.forEach(function (it) { if (it.cutWait) { it.cutWait = false; it.notBefore = performance.now(); it.force = true; } }); };
+  // where a moment is, right now (world space); r = the body's radius for the limb anchor
+  var _mw = new THREE.Vector3(), _mw2 = new THREE.Vector3(), _mp = new THREE.Vector3();
+  function momStar(cc, out) {
+    for (var i = 0; i < edgeStars.length; i++) if (edgeStars[i].cc === cc && L_estar[i]) { out.fromArray(L_estar[i].local); EDGE.G.localToWorld(out); return true; }
+    return false;
+  }
+  function momSys(id, out) {
+    if (!id) return 0;
+    var F = UNI.frames[id] || UNI.frames['sys:' + id] || UNI.frames[String(id).replace(/^sys:/, '')];
+    if (F) { if (F.kind === 'galaxy' && F.gal) { out.copy(F.gal.world); return F.gal.coreR * (F.gal.nd.scale || 1) * 2; } if (isNetF(F)) { out.copy(NET_C); return 30; } out.copy(F.center); return 20; }
+    var g = galaxies[String(id).replace(/^(sys|pve):/, '')]; if (g) { out.copy(g.world); return g.coreR * 2; }
+    if (/internet|wan|edge|web/.test(String(id))) { out.copy(SUN); return SUN_R; }
+    return 0;
+  }
+  function momWhere(it, out) {
+    var m = it.m, T = m.target || {}, R;
+    if (T.node && (R = recOf(T.node)) && evcWorld(R, out)) return R.role === 'guest' ? 6 : R.role === 'planet' ? 14 : 8;
+    if (T.lane) {
+      var p = String(T.lane).split('>'), ra = momSys('sys:' + p[0], _mw), rb = momSys('sys:' + (p[1] || ''), _mw2);
+      if (ra && rb) { it.la = (it.la || new THREE.Vector3()).copy(_mw); it.lb = (it.lb || new THREE.Vector3()).copy(_mw2); out.copy(_mw).lerp(_mw2, 0.5); return 10; }
+    }
+    if (T.cc && (m.kind === 'ban' || !T.sys)) { if (momStar(T.cc, out)) return 10; }
+    var r = momSys(T.sys, out); if (r) return r;
+    if (m.kind === 'ban' || m.kind === 'visitor' || m.kind === 'storm') { out.copy(SUN); return SUN_R; }
+    var sh = D.toShot || D.to; if (sh && sh.look) { out.copy(sh.look); return 20; }
+    out.set(0, 0, 0); return 20;
+  }
+  function momVisible(p) { _mp.copy(p).project(cam); return _mp.z < 1 && Math.abs(_mp.x) < 0.92 && Math.abs(_mp.y) < 0.88; }
+  function momFree() { for (var i = 0; i < MOM.pool.length; i++) if (!MOM.pool[i].it) return MOM.pool[i]; return null; }
+  function momStart(it, slot, now) {
+    var m = it.m, v = MOM_VIS[m.kind] || MOM_VIS.ping, asset = v[0], tint = v[2], tk = v[3];
+    if (m.kind === 'backup' && m.color === 'alert') { asset = 'flare'; tint = MOM_RED; tk = 0.35; }           // a failed run flares red
+    var fx = asset === 'spark' ? null : WFX.fx[asset];
+    if (!fx && asset !== 'spark') { MOM.log.push([Math.round(now), m.id, m.kind, 'no-asset']); return false; }   // no v3 sheet: no sprite (v2 behaviour)
+    var bar = tourBar() * 1000, frac = v[1];
+    if ((+m.tier || 2) === 2) frac = Math.min(frac, 0.06); else if ((+m.tier || 2) === 3) frac = Math.min(frac, 0.009);
+    var dur = fx ? (fx.loop ? bar : fx.frames / fx.fps * 1000) : 500;
+    if (asset === 'warp') dur = Math.min(bar, dur);
+    var t0 = it.startAt && it.startAt < now && now - it.startAt < dur ? it.startAt : now;
+    slot.it = it; it.slot = slot; it.t0 = t0; it.dur = dur; it.fx = fx; it.frac = frac; it.mode = v[4]; it.asset = asset;
+    var u = slot.mesh.material.uniforms;
+    u.map.value = fx ? fx.tex : TEX_PSF; u.tintK.value = tint ? tk : 0; if (tint) u.tint.value.setRGB(tint[0], tint[1], tint[2]);
+    u.gain.value = (+m.tier || 2) === 1 ? 2.4 : (+m.tier || 2) === 2 ? 1.8 : 1.4;
+    if (!fx) u.cell.value.set(0, 0, 1, 1);
+    slot.mesh.visible = true;
+    var tier = +m.tier || 2;
+    if (tier === 1) MOM.lastT1 = now; else if (tier === 2) MOM.lastT2 = now;
+    if (tier < 3) MOM.hist.push(now);
+    // QA log: [frame ms, id, kind, source, frame ms - the wall's start (lightstate t0 on this clock; 0 when none), height fraction]
+    MOM.started++; MOM.log.push([Math.round(now), m.id, m.kind, it.src, it.startAt ? Math.round((now - it.startAt) * 10) / 10 : 0, frac, Date.now()]); if (MOM.log.length > 600) MOM.log.shift();
+    // the story line for this moment's bar: only where no wall story is shown (solo / free); the wall's own line otherwise
+    var st = it.story || (it.src === 'light' ? '' : String(m.text || ''));
+    if (st && !WALL.story && tier < 3) { setStory(st); MOM.storyUntil = now + Math.max(bar, Math.min(dur, 2 * bar)); }
+    if (m.kind === 'storm') { THREAT.waveT = 0; THREAT.flashT = 1.3; }                                          // the threat pulse
+    return true;
+  }
+  function momLegacy() { return !BED && !MOM.live; }       // the older data-driven cuts (threat / audience / device events) when no moments feed exists
+  function momTick(dt) {
+    var now = FRAME_TS || performance.now(), act = 0;
+    // start what may start
+    for (var i = 0; i < MOM.q.length; i++) {
+      var it = MOM.q[i];
+      if (now - it.at > it.ttl && !it.cutWait) { MOM.q.splice(i--, 1); MOM.dropped++; MOM.log.push([Math.round(now), it.m.id, it.m.kind, 'expired']); continue; }
+      if (now < it.notBefore || it.cutWait) continue;
+      if (it.startAt && now < it.startAt - 8) continue;
+      var slot = momFree(); if (!slot) break;
+      if (it.gate && !it.gated) { if (!momGate(it, now)) continue; it.gated = true; }
+      var r = momWhere(it, _mw), vis = momVisible(_mw), tier = +it.m.tier || 2;
+      if (!vis && !it.force && it.src !== 'light') {
+        if (tier === 3) { MOM.q.splice(i--, 1); continue; }
+        if (tier === 1 && !it.cutAsked) {
+          it.cutAsked = true;
+          if (D.mode === 'solo' && !SOLO.cut && now - MOM.lastCut > 30000) {
+            MOM.lastCut = now; it.cutWait = true;
+            var sh = fitShot(_mw.clone(), Math.max(60, r * 4), camPos.clone().sub(_mw).normalize().add(new THREE.Vector3(0, 0.35, 0)).normalize(), 1.15);
+            SOLO.cut = { key: 'cut:' + it.m.id, name: String(it.m.text || ''), subj: { kind: 'event', id: it.m.id }, shot: sh, hold: tourBar() };
+            continue;
+          }
+          if (D.mode === 'free' && !TC.on && now - MOM.lastCut > 30000) {
+            MOM.lastCut = now;
+            var sh2 = fitShot(_mw.clone(), Math.max(60, r * 4), camPos.clone().sub(_mw).normalize().add(new THREE.Vector3(0, 0.35, 0)).normalize(), 1.15);
+            sh2.subj = { kind: 'event', id: it.m.id }; beginCut('event', sh2, 2 * tourBar() * 1000); it.notBefore = now + 1000; continue;
+          }
+        }
+        if (tier === 1 && now - it.at > 20000) it.force = true;      // never lose an alert: after 20 s it plays where it is
+        continue;
+      }
+      MOM.q.splice(i--, 1);
+      if (!momStart(it, slot, now)) continue;
+    }
+    // draw what plays
+    var fovK = 2 * Math.tan(cam.fov * Math.PI / 360);
+    for (var j = 0; j < MOM.pool.length; j++) {
+      var sl = MOM.pool[j], P = sl.it; if (!P) continue;
+      var el = now - P.t0;
+      if (el >= P.dur) { sl.it = null; sl.mesh.visible = false; sl.mesh.material.uniforms.op.value = 0; continue; }
+      act++;
+      var rr = momWhere(P, _mw), u = sl.mesh.material.uniforms, fx = P.fx, f = el / P.dur;
+      var dist = Math.max(20, cam.position.distanceTo(_mw)), h = P.frac * dist * fovK, w = h * (fx ? fx.aspect : 1);
+      var me = sl.mesh; me.quaternion.copy(cam.quaternion);
+      if (P.mode === 'comet') {                               // from the country's side (or the far sky) into the target, over the bar
+        if (!P.from) { P.from = new THREE.Vector3(); if (!(P.m.target && P.m.target.cc && momStar(P.m.target.cc, P.from))) P.from.copy(EDGE_POS); }
+        var e = f * f * (3 - 2 * f); me.position.copy(P.from).lerp(_mw, 0.35 + 0.65 * e);
+        _mp.copy(_mw).project(cam); _mw2.copy(P.from).project(cam);           // the head (u 0.82) leads along the screen-space path
+        me.rotateZ(Math.atan2((_mp.y - _mw2.y) * viewH(), (_mp.x - _mw2.x) * viewW()));
+      } else if (P.mode === 'lane' && P.la && P.lb) {
+        me.position.copy(P.la).lerp(P.lb, 0.5);
+        _mp.copy(P.lb).project(cam); _mw2.copy(P.la).project(cam);
+        var dxl = (_mp.x - _mw2.x) * viewW() / 2, dyl = (_mp.y - _mw2.y) * viewH() / 2, lenPx = Math.sqrt(dxl * dxl + dyl * dyl);
+        me.rotateZ(Math.atan2(dyl, dxl)); w = clamp(lenPx * 0.8, 60, viewW() * 0.6) / viewH() * dist * fovK;
+      } else if (P.mode === 'limb') {                         // the flare stands on the body's limb, base at the limb
+        _mw2.set(0, 1, 0).applyQuaternion(cam.quaternion); me.position.copy(_mw).addScaledVector(_mw2, rr + h * 0.5);
+      } else me.position.copy(_mw);
+      me.scale.set(w, h, 1);
+      // flipbook cell (row-major from the top-left; textures are flipped at decode, so row r sits at v = rows-1-r)
+      if (fx) {
+        var fps = P.asset === 'warp' ? 27 : fx.fps, k = Math.floor(el / 1000 * fps);   // the warp never scrolls at a multiple of 30/60 px a frame
+        k = fx.loop ? k % fx.frames : Math.min(fx.frames - 1, k);
+        u.cell.value.set(k % fx.cols, fx.rows - 1 - Math.floor(k / fx.cols), fx.cols, fx.rows);
+      }
+      var fin = clamp(el / 80, 0, 1), fout = fx && !fx.loop ? 1 : clamp((1 - f) / 0.15, 0, 1);
+      u.op.value = fin * fout * (P.asset === 'spark' ? 1 - f : 1);
+    }
+    if (act > MOM.peak) MOM.peak = act;
+    if (MOM.storyUntil && now > MOM.storyUntil) { MOM.storyUntil = 0; if (!WALL.story) setStory(''); }
+  }
+
+  /* ---- OLED burn-in care (LITE and the stream profile). Every HUD element drifts on its own slow orbit (+-8 px, one turn
+     in 4-6 min, its own phase) through the CSS `translate` property (composes with each element's own transform), and dims
+     to 40 % (CSS filter, multiplies with whatever opacity the element has) once its content has not changed for 30 s; a
+     change brings it back. LITE hides the HUD after 10 min without input (no presence source there). Nothing that is
+     drawn stays static above 50 % opacity for 3 min. 1 Hz, a handful of style writes. */
+  var BURN = { on: BED || LITE, els: [], lastInput: Date.now(), hidden: false };
+  (function () {
+    if (!BURN.on) return;
+    document.body.classList.add('nx-oled');
+    var ids = ['clock', 'date', 'alert', 'status', 'card-gpu', 'card-nb', 'caption', 'legend', 'updated'];
+    ids.forEach(function (id, i) { var el = $(id); if (el) BURN.els.push({ el: el, per: 240 + 120 * i / (ids.length - 1), ph: i * 2.399, sig: '', since: Date.now(), dim: false }); });
+    function onInput() { BURN.lastInput = Date.now(); if (BURN.hidden) { BURN.hidden = false; document.body.classList.remove('nx-hudoff'); } }
+    ['keydown', 'pointerdown', 'pointermove', 'wheel'].forEach(function (e) { addEventListener(e, onInput, { passive: true }); });
+    setInterval(function () {
+      var now = Date.now(), t = now / 1000;
+      for (var i = 0; i < BURN.els.length; i++) {
+        var B = BURN.els[i], a = TAU * t / B.per + B.ph;
+        B.el.style.translate = (8 * Math.cos(a)).toFixed(2) + 'px ' + (8 * Math.sin(a)).toFixed(2) + 'px';
+        var sg = B.el.textContent; if (sg !== B.sig) { B.sig = sg; B.since = now; }
+        var dim = now - B.since > 30000; if (dim !== B.dim) { B.dim = dim; B.el.classList.toggle('nx-dim', dim); }
+      }
+      if (LITE && !BURN.hidden && now - BURN.lastInput > 600000) { BURN.hidden = true; document.body.classList.add('nx-hudoff'); }
+    }, 1000);
+  })();
+
   /* ============================== loop ============================== */
   var clock = new THREE.Clock();
   var RENDER_ACTIVE = true, animRunning = true;
   var SIM_PAUSE = false, QA_HOLD = false;
-  function animate() {
+  function animate(ts) {
     // Room empty (see /api/presence): drop the rAF chain; the SSE below restarts it.
-    if (!RENDER_ACTIVE) { animRunning = false; return; }
+    if (!RENDER_ACTIVE || DK.lost) { animRunning = false; return; }
     requestAnimationFrame(animate);
+    var fts = typeof ts === 'number' && ts > 0 ? ts : performance.now();
+    if (FRAME_TS && fts > FRAME_TS) { var iv = fts - FRAME_TS; if (iv < 40) FRAME_IV += (iv - FRAME_IV) * 0.05; }
+    FRAME_TS = fts;
+    if (UHD) uhdTick(fts);
     var dt = Math.min(clock.getDelta(), MOTION.DT_MAX);
     if (SIM_PAUSE) return;
     if (QA_HOLD) dt = 0;                         // QA: keep rendering the SAME instant (A/B of render paths on identical frames)                       // NEXUS.sim() is stepping the scene by hand
     var c0 = performance.now();
     frame(dt);
     if (RS.pending) rsApply();                   // a render-scale step lands BEFORE this frame's render, never mid-chain
-    perfBegin(); composer.render(); perfEnd();
+    perfBegin(); composer.render(); perfEnd(); PERF.renders++;
+    if (DK.wake && !DK.wake.firstFrame) darkFirstFrame();
     lsTick(c0);
     bootTick();
-    perfTick(c0, performance.now() - c0);
+    if (UHD) UHD_F.cpu += (performance.now() - c0 - UHD_F.cpu) * 0.05; else perfTick(c0, performance.now() - c0);
     // live state for the verifier (final_verify.py reads body.dataset): one string build + at most one DOM write per second
     dsAcc += dt; dsFrames++;
     if (dsAcc >= 1) {
@@ -6414,7 +7074,7 @@
       // px floor on a 3D body (CSS px diameter): the overview constellation still reads as bodies, a close-up as models
       var far = LABEL.mode === 'over' || LABEL.mode === 'wan' || LABEL.mode === 'edge' || LABEL.mode === 'audience' || LABEL.mode === 'threat';
       B3MIN += ((far ? 6 : 9) - B3MIN) * (1 - Math.exp(-dt * 3));
-      B3.tick(SIM_T, { now: SIM_T, orbitR: 0, minPx: B3MIN, pxPerUnit: innerHeight / (2 * Math.tan(cam.fov * Math.PI / 360)) });
+      B3.tick(SIM_T, { now: SIM_T, orbitR: 0, minPx: B3MIN, pxPerUnit: viewH() / (2 * Math.tan(cam.fov * Math.PI / 360)) });
     }
     L_sw.pos.set(fab.switch.pos.x, fab.switch.pos.y + fabR('switch') + 16, fab.switch.pos.z);
     L_ap.pos.set(fab.ap.pos.x, fab.ap.pos.y + fabR('ap') + 16, fab.ap.pos.z);
@@ -6431,11 +7091,11 @@
     threatCaptionTick(nowMs);
     if (THREAT.secOn && nowMs > THREAT.secUntil) { THREAT.secOn = false; hud(); }
     if (TC.on && nowMs > TC.until) endThreatCut();
-    audTickCut(nowMs); evcTick(nowMs);
+    audTickCut(nowMs); evcTick(nowMs); momTick(dt);
     pingTick(dt); audTick(dt); cardTick(dt);
     var showcaseOn = wantShowcase();
     if (showcaseOn !== SC.active) toggleShowcase(showcaseOn);
-    if (SC.active) showcaseTick(dt); else if (TC.on) threatCutTick(dt); else if (D.mode === 'free') directorFreeTick(dt); else directorSyncTick(dt);
+    if (SC.active) showcaseTick(dt); else if (TC.on) threatCutTick(dt); else if (D.mode === 'solo') directorSoloTick(dt); else if (D.mode === 'free') directorFreeTick(dt); else directorSyncTick(dt);
     // §9.4: side panels dim to ~35 % while the camera travels (CSS body.nx-leg, eased), and come back for the hold
     var legNow = !SC.active && (TC.on ? TC.t < 1 : D.mode === 'sync' ? !!D.inTravel : D.t < 1);
     if (legNow !== LEG_ON) { LEG_ON = legNow; document.body.classList.toggle('nx-leg', legNow); }
@@ -6479,11 +7139,11 @@
     /* a galaxy's caption sits just above ITS OWN disc on screen: anchored on the core, lifted by the disc's projected
        half-height (the tilted arms project ~0.6 of their radius vertically). The old anchor, 150 units above and behind
        the core in disc space, landed on the next galaxy once growth put a second row behind the first. */
-    var pxK = innerHeight / (2 * Math.tan(cam.fov * Math.PI / 360));
+    var pxK = viewH() / (2 * Math.tan(cam.fov * Math.PI / 360));
     NODES.forEach(function (n) {
       var gal = galaxies[n.id], L = L_gal[n.id]; L.on = estateLbl && !n.gone; L.pos.copy(gal.world);
       var dC = Math.max(1, cam.position.distanceTo(gal.world)), rpx = 245 * (n.scale || 1) * 0.6 / dC * pxK;
-      L.off[1] = -Math.min(rpx + 14, innerHeight * 0.42);
+      L.off[1] = -Math.min(rpx + 14, viewH() * 0.42);
     });
     // world-space anchor (not O-local like the two estate galaxies): the EDGE's steep tilt puts O's +Y almost
     // along the view axis, so an O-local "above the core" landed beside the disc and off the right edge
@@ -6507,26 +7167,179 @@
   L_gw.pos.set(fab.gateway.pos.x, fab.gateway.pos.y + fabR('gateway') + 20, fab.gateway.pos.z); L_gw.off = [0, -20];
   L_sw.pos.set(fab.switch.pos.x, fab.switch.pos.y + fabR('switch') + 16, fab.switch.pos.z); L_sw.off = [0, -20];
   L_ap.pos.set(fab.ap.pos.x, fab.ap.pos.y + fabR('ap') + 16, fab.ap.pos.z); L_ap.off = [0, -20];
-  enterFreeRoam();
+  if (BED) enterSolo(); else enterFreeRoam();
   (function () {
     if (typeof EventSource !== 'function') return;
     /* the presence pause is for the screen in the room the sensor watches: a LITE device (a TV or a phone
-       elsewhere) and ?awake=1 keep rendering whoever is in that room */
-    if (LITE || /[?&]awake=1/.test(location.search)) return;
+       elsewhere), the ?bed=1 profile and ?awake=1 keep rendering whoever is in that room (PRESENCE_PAGE) */
+    if (!PRESENCE_PAGE) return;
     sse('/api/presence/stream', function (ev) {
       try {
-        var d = JSON.parse(ev.data);
-        RENDER_ACTIVE = ('effective' in d) ? d.effective : d.active;
-        // keep elapsedTime across the pause, or the director fast-forwards the
-        // whole idle period on the first frame back (see index.html wakeRender)
-        if (RENDER_ACTIVE && !animRunning) {
-          animRunning = true;
-          var keep = clock.elapsedTime; clock.getDelta(); clock.elapsedTime = keep;
-          requestAnimationFrame(animate);
-        }
+        var d = JSON.parse(ev.data), on = ('effective' in d) ? !!d.effective : !!d.active;
+        DK.presence = on;
+        if (!on) goDark(); else if (NB_DARK.state === 'dark' || NB_DARK.state === 'deep') wakeNow('presence');
       } catch (e) { }
     });
   })();
+  /* ============================== dark, deep and the wake ==============================
+     Presence `effective` false (PRESENCE_PAGE only):
+       dark (0-10 min): the canvas AND the HUD fade to opacity 0 over 2 s on a pure-black page (nexus.html: body.nb-dark), then
+            the rAF loop stops. Every HUD poll / timer pauses (live()); the presence SSE stays open, the lightstate SSE stays
+            open but only records the latest packet (the wall's wake t0 must reach a dark page), the pulse SSE is ignored.
+            The WebGL context is kept: the wake is instant.
+       deep (> 10 min): WEBGL_lose_context releases the context (the GPU memory of every texture, buffer and target). The
+            wake restores it and REBUILDS what a lost context breaks: the timer-query extension and its query pool (NEXUS.PERF
+            goes blind after a restore otherwise), the half-float colour-buffer extension the HDR targets need, the lightsync
+            pixel-pack ring (NB_PIXELS) and its target; three re-creates every program, texture, buffer and render target on
+            first use, and prewarm() compiles + uploads them before the first visible frame. No frame within 4 s of the
+            restore = the page reloads itself (same URL).
+     Presence true: the wake show. t = 0 is black with a core flash on the current stop's subject; the reveal (the baked
+     fx.reveal mask, feather 0.15) opens the scene over one bar from t0 + 0.1 s (the wall's lightstate phase "wake" t0 wins
+     when it is fresh, so both screens open together); the HUD fades in over the last 0.6 s. A deep wake plays the same
+     sequence once the restore is done, from black. The tour goes on in step with the wall (which plays the replay moments
+     first); a TV without a fresh wall plays up to 4 replay moments itself (MOM), then tours. */
+  var DK = { fadeT: null, deepT: null, reloadT: null, ext: null, lost: false, deepS: 600, fadeMs: 2000, wake: null, wallT0: null, presence: true, log: [] };
+  function darkSet(state) {
+    var b = document.body, h = document.documentElement, dark = state === 'dark' || state === 'deep';
+    NB_DARK.state = state; NB_DARK.since = Date.now();
+    b.classList.toggle('nb-dark', dark); h.classList.toggle('nb-dark', dark);
+    b.classList.toggle('nb-deep', state === 'deep');
+    b.classList.toggle('nb-asleep', state !== 'awake');
+    b.classList.toggle('nb-waking', state === 'waking');
+    DK.log.push([Math.round(performance.now()), state]); if (DK.log.length > 400) DK.log.shift();
+  }
+  function goDark() {
+    if (!PRESENCE_PAGE || NB_DARK.state === 'dark' || NB_DARK.state === 'deep') return;
+    DK.wake = null; document.body.classList.remove('nb-black', 'nb-hudin');
+    darkSet('dark');                                       // nexus.html: canvas + HUD to opacity 0 over 2 s, page black
+    clearTimeout(DK.fadeT); DK.fadeT = setTimeout(function () { DK.fadeT = null; if (NB_DARK.state === 'dark') RENDER_ACTIVE = false; }, DK.fadeMs + 80);
+    clearTimeout(DK.deepT); DK.deepT = setTimeout(goDeep, DK.deepS * 1000);
+  }
+  function goDeep() {
+    DK.deepT = null;
+    if (NB_DARK.state !== 'dark') return;
+    RENDER_ACTIVE = false;
+    try { DK.ext = DK.ext || rndr.getContext().getExtension('WEBGL_lose_context'); } catch (e) { DK.ext = null; }
+    if (!DK.ext) return;                                   // no extension: stay in the dark stage
+    darkSet('deep');
+    glReset();
+    try { DK.ext.loseContext(); } catch (e) { }
+  }
+  // what a lost context invalidates on our side (three resets its own state on the context events)
+  function glReset() {
+    PERF.pool.length = 0; PERF.live.length = 0; PERF.cur = null; PERF.n = 0; PERF.fn = 0;
+    if (LS) { LS.fly.length = 0; LS.ready = null; LS.want = null; if (LS.rt) { try { LS.rt.dispose(); } catch (e) { } LS.rt = null; } LS.W = 0; LS.H = 0; }
+  }
+  function glRebuild() {
+    var gl = rndr.getContext();
+    if (HDR) { try { gl.getExtension('EXT_color_buffer_float'); } catch (e) { } }
+    try { gl.getExtension('OES_texture_float_linear'); } catch (e) { }
+    try { PERF.ext = !UHD && rndr.capabilities.isWebGL2 ? gl.getExtension('EXT_disjoint_timer_query_webgl2') : null; } catch (e) { PERF.ext = null; }
+    glReset();
+    RS.pending = true;                                     // re-applies the pixel ratio to the canvas and every composer target
+    var t0 = performance.now();
+    try { scene.traverse(function (o) { var m = o.material; if (!m) return; (Array.isArray(m) ? m : [m]).forEach(function (mm) { for (var k in mm) { var v = mm[k]; if (v && v.isTexture && v.image) rndr.initTexture(v); } if (mm.uniforms) for (var u in mm.uniforms) { var w = mm.uniforms[u].value; if (w && w.isTexture && w.image && !w.isRenderTargetTexture) rndr.initTexture(w); } }); }); } catch (e) { }
+    prewarm();
+    cpuMark('restore', t0);
+    PERF.graceUntil = performance.now() + 15000;           // shader / upload spikes after a restore are not the steady state (deep3: a step 6-10 s after restores)
+  }
+  canvas.addEventListener('webglcontextlost', function (e) { e.preventDefault(); DK.lost = true; GL_GEN.n++; glReset(); }, false);
+  canvas.addEventListener('webglcontextrestored', function () {
+    DK.lost = false; NB_DARK.restores++;
+    glRebuild();
+    if (DK.wake && DK.wake.deep) {                        // the deep wake: the show starts now, from black
+      var now = performance.now(); DK.wake.restoredAt = now; DK.wake.rs = Math.max(now + 100, DK.wallT0 && now - DK.wallT0.at < 3000 ? DK.wallT0.t0 : 0);
+    } else if (NB_DARK.state === 'awake' || NB_DARK.state === 'waking') {   // a spontaneous loss (GPU reset) while awake
+      DK.reloadT = setTimeout(function () { location.reload(); }, 4000); DK.selfHeal = PERF.renders;
+    }
+    if (NB_DARK.state !== 'dark' && NB_DARK.state !== 'deep') startLoop();
+  }, false);
+  function startLoop() {
+    RENDER_ACTIVE = true; rafFlush();
+    if (!animRunning) { animRunning = true; var keep = clock.elapsedTime; clock.getDelta(); clock.elapsedTime = keep; requestAnimationFrame(animate); }
+  }
+  function wakeNow(src) {
+    if (!PRESENCE_PAGE) return;
+    clearTimeout(DK.fadeT); DK.fadeT = null; clearTimeout(DK.deepT); DK.deepT = null;
+    var now = performance.now(), deep = NB_DARK.state === 'deep' || DK.lost;
+    PERF.fn = 0; PERF.graceUntil = now + 6000;
+    DK.wake = { src: src, t0: now, rs: now + 100, deep: deep, first: 0, firstFrame: false, hud: false };
+    if (!deep && DK.wallT0 && now - DK.wallT0.at < 3000 && Math.abs(DK.wallT0.t0 - DK.wake.rs) < 2000) DK.wake.rs = DK.wallT0.t0;
+    if (deep) {
+      DK.wake.rs = Infinity;                               // set when the restore lands (webglcontextrestored)
+      document.body.classList.add('nb-black');             // the canvas stays black (opacity 0) until the restored first frame
+      darkSet('waking');
+      clearTimeout(DK.reloadT); DK.reloadT = setTimeout(function () { if (!DK.wake || !DK.wake.firstFrame) location.reload(); }, 4000);
+      try { if (DK.ext && DK.lost) DK.ext.restoreContext(); else if (!DK.lost) { DK.wake.rs = now + 100; DK.wake.restoredAt = now; startLoop(); } } catch (e) { location.reload(); }
+    } else {
+      document.body.classList.add('nb-black');             // the canvas still holds the last lit frame: hidden until a new one is drawn
+      darkSet('waking');
+      startLoop();
+    }
+    flashAim();
+    wakeResume();
+  }
+  // the restored context drew its first frame: the black veil lifts (the reveal mask keeps the frame black until rs)
+  function darkFirstFrame() {
+    DK.wake.firstFrame = true; clearTimeout(DK.reloadT); DK.reloadT = null;
+    document.body.classList.remove('nb-black');
+  }
+  // the HUD, the data and the director come back: everything paused in the dark stage runs once now
+  function wakeResume() {
+    if (WALL.pend) { var p = WALL.pend; WALL.pend = null; WALL.lastKey = ''; try { applyWallState(p); } catch (e) { } }
+    pollAll(); pollTour(); pollShowtime(); pollUniverse(); if (!NXF.nothreat) pollThreats(); pollLightstate();
+    if (window.MOM_WAKE) window.MOM_WAKE();
+    if (MOM && MOM.onWake) MOM.onWake();
+  }
+  // the wall's lightstate (fresh): phase "wake" + t0 = its reveal start (epoch s). Both screens are assumed to share one clock (same host, or NTP).
+  function darkWallPhase(s) {
+    if (!PRESENCE_PAGE || s.phase !== 'wake' || !(+s.t0 > 0)) return;
+    var now = performance.now(), t0p = now + (s.t0 * 1000 - Date.now());
+    if (DK.wallT0 && DK.wallT0.id === s.t0) return;
+    DK.wallT0 = { at: now, t0: t0p, id: s.t0 };
+    var W = DK.wake;
+    if (W && !W.deep && Math.abs(t0p - W.rs) < 2000) W.rs = t0p;                    // follow the wall's reveal start
+    else if (W && W.deep && W.restoredAt && t0p > now) W.rs = t0p;
+    else if (!W && (NB_DARK.state === 'dark' || NB_DARK.state === 'deep') && now - t0p < 1500) wakeNow('lightstate');   // the wall heard it first
+  }
+  // the core flash goes on the CURRENT stop's subject (the look point of the shot the director holds)
+  var _fl = new THREE.Vector3();
+  function flashAim() {
+    var W = DK.wake; if (!W) return;
+    var sh = D.toShot || D.to; W.fx = 0.5; W.fy = 0.5;
+    if (sh && sh.look) { cam.updateMatrixWorld(); _fl.copy(sh.look).project(cam); if (_fl.z < 1 && Math.abs(_fl.x) < 0.95 && Math.abs(_fl.y) < 0.95) { W.fx = _fl.x * 0.5 + 0.5; W.fy = _fl.y * 0.5 + 0.5; } }
+  }
+  // per frame, from the grade pass: the reveal progress, the flash, the HUD fade-in, the end of the show
+  function wakeGrade(u) {
+    var W = DK.wake;
+    if (!W) { if (u.uRevOn.value) u.uRevOn.value = 0; if (u.uFlash.value.w) u.uFlash.value.w = 0; return; }
+    var now = FRAME_TS || performance.now(), bar = tourBar() * 1000;
+    if (!W.first && W.rs !== Infinity) { W.first = now; NB_DARK.lastWakeMs = Math.round(now - W.t0); }
+    u.uRevOn.value = 1;
+    var p = W.rs === Infinity ? 0 : clamp((now - W.rs) / bar, 0, 1);
+    u.uRevP.value = p * p * (3 - 2 * p);
+    // flash: fx.supernova cells 0-3 over the first 0.25 s, then cell 3 fading through the reveal (a warm PSF without the atlas)
+    var tf = W.rs === Infinity ? -1 : now - (W.rs - 100);
+    if (tf >= 0 && tf < 1400) {
+      var cell = Math.min(3, Math.floor(tf / 62.5)), F3 = WFX.flash;
+      u.uFlash.value.set(W.fx, W.fy, 0.085 * (F3 ? 1 : 0.7), (tf < 250 ? 1 : Math.exp(-(tf - 250) / 380)) * (F3 ? 1.25 : 0.9));
+      if (F3) { u.uFlashTex.value = 1; u.tFlash.value = F3.tex; u.uFlashCell.value.set(cell % F3.cols, F3.rows - 1 - Math.floor(cell / F3.cols), F3.cols, F3.rows); }
+      else u.uFlashTex.value = 0;
+    } else u.uFlash.value.w = 0;
+    if (!W.hud && W.rs !== Infinity && now >= W.rs + bar - 600) {   // HUD in over the last 0.6 s of the reveal
+      W.hud = true; var b = document.body; b.classList.add('nb-hudin'); b.classList.remove('nb-waking');
+      setTimeout(function () { b.classList.remove('nb-hudin'); }, 700);
+    }
+    if (W.rs !== Infinity && now >= W.rs + bar + 20) {                           // fully open (p = 1 opens every mask value): the show is over
+      W.revealEnd = now; DK.lastWake = { src: W.src, deep: W.deep, t0: W.t0, rs: W.rs, first: W.first, end: now };
+      DK.wake = null; u.uRevOn.value = 0; u.uFlash.value.w = 0;
+      darkSet('awake');
+      if (MOM && MOM.afterWake) MOM.afterWake();
+    }
+  }
+  /* QA: the dark stage timings and a forced deep stage; the state machine itself is driven by presence */
+  window.NB_DARK_QA = { cfg: function (o) { if (o && o.deepS) DK.deepS = +o.deepS; return { deepS: DK.deepS, fadeMs: DK.fadeMs }; }, DK: DK };
+
   /* ============================== performance (2026-10-05) ==============================
      PERF: one EXT_disjoint_timer_query_webgl2 query around composer.render() per frame (pooled, read back a few frames
      later, never stalls). perfTick() turns the measured GPU ms into the render scale RS.s with hysteresis:
@@ -6540,11 +7353,63 @@
      Without the extension it falls back to rAF intervals and only ever steps down (rAF can lie about frames, so
      it never raises the scale on that evidence). NEXUS.PERF.lock(s) / nxflags rs=0.7 pins a scale for A/B. */
   // 0.6/0.5 rungs so a weak GPU can keep stepping down; LITE starts lower
-  var RS_K = LITE ? [0.72, 0.6, 0.5, 0.42] : [1, 0.88, 0.78, 0.7, 0.6, 0.5], RS_HI = 11.0;
+  /* The screen in the room holds a locked 60. A step DOWN needs 1.5 s of frame time over budget: the p75 of the rAF
+     intervals of the last 1.5 s above FT_OVER (20 ms = frames that missed their 16.7 ms vsync; a healthy 60 Hz run
+     jitters around 16.7 and never gets there), evaluated every 0.5 s - a single GPU-time spike or one long frame cannot move
+     a p75. GPU time (the timer queries) is still read for NEXUS.PERF and for the way back UP (predicted headroom at the next
+     rung). No evaluation while dark / waking, in the 6 s after the reveal, a wake, a context restore or a resize (compiles
+     and uploads are not the steady state). The ?bed=1 profile: rung floor 0.88 and the glow is never switched off. LITE
+     keeps its own fixed-0.72 ladder exactly as before (perfTickLite). */
+  var RS_K = LITE ? [0.72, 0.6, 0.5, 0.42] : BED ? [1, 0.88] : [1, 0.88, 0.78, 0.7, 0.6, 0.5], RS_HI = 11.0, FT_OVER = 20, FT_WIN = 1500;
   RS.idx = 0;
   var PERF = { ext: null, pool: [], live: [], cur: null, ms: new Float32Array(48), n: 0, w: 0, p75: 0, hot: 0, cool: 0, lastStep: 0, blockUp: 0, nextEval: 0,
-               pauseTimer: false, steps: [], late: 0, frames: 0, lastRaf: 0, cpu: {}, blockDown: 0, preP: 0, verifyAt: 0 };
-  try { if (rndr.capabilities.isWebGL2) PERF.ext = rndr.getContext().getExtension('EXT_disjoint_timer_query_webgl2'); } catch (e) { }
+               pauseTimer: false, steps: [], late: 0, frames: 0, lastRaf: 0, cpu: {}, blockDown: 0, preP: 0, verifyAt: 0,
+               renders: 0, ft: new Float32Array(512), ftT: new Float64Array(512), fw: 0, fn: 0, fp75: 0, graceUntil: 0, lastFts: 0 };
+  try { if (!UHD && rndr.capabilities.isWebGL2) PERF.ext = rndr.getContext().getExtension('EXT_disjoint_timer_query_webgl2'); } catch (e) { }
+  /* ---- UHD (?uhd=1) canvas ladder. The TV has no timer query and its rAF is locked to 60 Hz, so the measure is the rAF
+     interval itself (the rAF timestamps: 16.7 ms, or 33.3 when a frame was missed):
+       down one rung  p95 of the last 90 intervals > 19.5 ms, checked every 1.5 s, at most one rung per 1.5 s; the rung that
+                      failed is barred for 60 s, doubling each time it fails again (cap 16 min), so a rung the GPU cannot
+                      hold does not cost a stutter every minute; at the last rung the glow goes instead (bloomOff)
+       up one rung    after ~8 s with p95 <= 17.4 ms and fewer than 2 intervals over 25 ms in the last 480, if not barred
+     No sampling while loading, dark / waking, or in the grace after a reveal, wake, context restore or resize (same rule
+     as perfTick). An interval is clamped to 250 ms, never dropped: a stalled rung must still step down. The last rung that
+     held for 8 s is kept in localStorage (written only when it changes) and is where the next load starts. */
+  var UHD_F = { ms: new Float32Array(480), n: 0, w: 0, last: 0, evalAt: 0, stableAt: 0, lastStep: 0, bar: [], fail: [], saved: UHD_SAVED,
+                cpu: 0, steps: [] };
+  function uhdStats(count) {
+    var n = Math.min(UHD_F.n, count), a = [], over = 0;
+    for (var i = 0; i < n; i++) { var v = UHD_F.ms[(UHD_F.w - 1 - i + UHD_F.ms.length) % UHD_F.ms.length]; a.push(v); if (v > 25) over++; }
+    a.sort(function (x, y) { return x - y; });
+    return { n: n, p50: n ? a[Math.ceil(n * 0.50) - 1] : 0, p95: n ? a[Math.ceil(n * 0.95) - 1] : 0, over25: over };
+  }
+  function uhdSet(idx, now, why) {
+    RS.s = UHD_K[idx]; RS.pending = true; UHD_F.lastStep = now; UHD_F.stableAt = 0; UHD_F.n = 0;
+    UHD_F.steps.push([Math.round(now), RS.s, why]); if (UHD_F.steps.length > 40) UHD_F.steps.shift();
+  }
+  function uhdTick(now) {
+    var dt = UHD_F.last ? now - UHD_F.last : 0; UHD_F.last = now;
+    if (!BOOT.revealed || NB_DARK.state !== 'awake' || now < PERF.graceUntil || now - (BOOT.tReveal || 0) < 6000) { UHD_F.n = 0; UHD_F.stableAt = 0; return; }
+    if (dt > 0) { UHD_F.ms[UHD_F.w] = Math.min(dt, 250); UHD_F.w = (UHD_F.w + 1) % UHD_F.ms.length; UHD_F.n = Math.min(UHD_F.n + 1, UHD_F.ms.length); }
+    if (UHD_PIN != null || now < UHD_F.evalAt || UHD_F.n < 90) return;
+    UHD_F.evalAt = now + 1500;
+    var q = uhdStats(90), idx = UHD_K.indexOf(RS.s);
+    if (q.p95 > 19.5 && now - UHD_F.lastStep >= 1500) {
+      if (idx > 0) {
+        UHD_F.fail[idx] = Math.min((UHD_F.fail[idx] || 0) + 1, 5); UHD_F.bar[idx] = now + 60000 * Math.pow(2, UHD_F.fail[idx] - 1);
+        uhdSet(idx - 1, now, 'raf p95 ' + q.p95.toFixed(1) + 'ms');
+      } else bloomOff('uhd raf ' + q.p95.toFixed(1) + 'ms');
+      return;
+    }
+    var all = uhdStats(480);
+    if (q.p95 <= 17.4 && all.over25 < 2) {
+      if (!UHD_F.stableAt) UHD_F.stableAt = now - 1500;
+      if (UHD_F.n >= 450 && now - UHD_F.stableAt >= 8000 && idx < uhdTop() && now >= (UHD_F.bar[idx + 1] || 0)) { uhdSet(idx + 1, now, 'headroom'); return; }
+    } else UHD_F.stableAt = 0;
+    if (UHD_F.stableAt && now - UHD_F.stableAt >= 8000 && UHD_F.saved !== RS.s) {
+      try { localStorage.setItem('nx.uhd.rs', String(RS.s)); UHD_F.saved = RS.s; } catch (e) { }
+    }
+  }
   function perfBegin() {
     if (!PERF.ext || PERF.pauseTimer || PERF.cur) return;
     var gl = rndr.getContext(); if (PERF.live.length > 6) return;                      // results not coming back: do not pile up queries
@@ -6572,7 +7437,35 @@
     if (d > 0) { PERF.blockUp = now + 15000; PERF.verifyAt = why === 'undo' ? 0 : now + 3000; } else PERF.verifyAt = 0;
     PERF.steps.push([Math.round(now), +RS.s.toFixed(3), why]); if (PERF.steps.length > 20) PERF.steps.shift();
   }
+  var _fp = new Float32Array(512);
+  function frameP75(nowMs) {
+    var n = 0, lo = nowMs - FT_WIN;
+    for (var i = 0; i < PERF.fn; i++) if (PERF.ftT[i] >= lo) _fp[n++] = PERF.ft[i];
+    if (n < 30) return -1;
+    var a = _fp.subarray(0, n); a.sort(); return a[Math.min(n - 1, Math.floor(n * 0.75))];
+  }
   function perfTick(nowMs, cpuMs) {
+    if (LITE) return perfTickLite(nowMs, cpuMs);
+    var c = PERF.cpu.frame || (PERF.cpu.frame = { last: 0, max: 0 }); c.last = cpuMs; if (cpuMs > c.max) c.max = cpuMs;
+    perfHarvest();
+    var fts = FRAME_TS || nowMs;
+    if (PERF.lastFts && fts > PERF.lastFts) { PERF.ft[PERF.fw] = fts - PERF.lastFts; PERF.ftT[PERF.fw] = fts; PERF.fw = (PERF.fw + 1) % PERF.ft.length; if (PERF.fn < PERF.ft.length) PERF.fn++; }
+    PERF.lastFts = fts;
+    if (nowMs < PERF.nextEval) return;
+    PERF.nextEval = nowMs + 500;
+    if (PERF.ext && PERF.n >= 20) PERF.p75 = perfP75();
+    if (RS.lock || !BOOT.revealed || PERF.pauseTimer || NB_DARK.state !== 'awake' || nowMs < PERF.graceUntil || nowMs - (BOOT.tReveal || 0) < 6000) { PERF.hot = 0; PERF.cool = 0; return; }
+    var fp = PERF.fp75 = frameP75(nowMs); if (fp < 0) return;
+    PERF.hot = fp > FT_OVER ? PERF.hot + 1 : 0;
+    if (PERF.hot >= 1 && nowMs - PERF.lastStep > FT_WIN && nowMs > PERF.blockDown) {
+      if (RS.idx < RS_K.length - 1) { rsStep(1, 'frame p75 ' + fp.toFixed(1) + 'ms'); PERF.verifyAt = 0; PERF.blockDown = nowMs + 5000; PERF.fn = 0; return; }
+      if (!BED && PERF.hot >= 3) bloomOff('frame p75 ' + fp.toFixed(1) + 'ms');
+    }
+    var k = RS.idx > 0 ? RS_K[RS.idx - 1] / RS_K[RS.idx] : 0;
+    PERF.cool = (k && nowMs > PERF.blockUp && fp < 17.5 && (!PERF.ext || (PERF.n >= 20 && PERF.p75 * k * k < RS_HI * 0.6))) ? PERF.cool + 1 : 0;
+    if (PERF.cool >= 8 && nowMs - PERF.lastStep > 4000) { rsStep(-1, 'headroom gpu ' + PERF.p75.toFixed(1) + 'ms'); PERF.fn = 0; }
+  }
+  function perfTickLite(nowMs, cpuMs) {
     var c = PERF.cpu.frame || (PERF.cpu.frame = { last: 0, max: 0 }); c.last = cpuMs; if (cpuMs > c.max) c.max = cpuMs;
     perfHarvest();
     if (PERF.lastRaf) { var iv = nowMs - PERF.lastRaf; PERF.frames++; if (iv > 27) PERF.late++; }
@@ -6611,16 +7504,18 @@
     if (exoLines) exoLines.material.opacity = 0.09 * RS.s;
   }
   function onResize() {
-    var w = innerWidth, h = innerHeight; if (w < 1 || h < 1) return;
+    var w = viewW(), h = viewH(); if (w < 1 || h < 1) return;
     var wasTiny = NATIVE.w < 64 * BASE_PR || NATIVE.h < 64 * BASE_PR;
-    BASE_PR = Math.min(window.devicePixelRatio || 1, 2);
-    NATIVE.w = w * BASE_PR; NATIVE.h = h * BASE_PR;
+    if (UHD) uhdLayout();
+    BASE_PR = UHD ? 2 : Math.min(window.devicePixelRatio || 1, 2);
+    NATIVE.w = w * (UHD ? 1 : BASE_PR); NATIVE.h = h * (UHD ? 1 : BASE_PR);
     cam.aspect = w / h; cam.updateProjectionMatrix();
-    RS.sMax = rsMaxFor(w, h); RS.s = RS.lock || Math.max(0.25, RS.sMax * RS_K[RS.idx]);
+    if (UHD) { RS.sMax = uhdMaxS(); if (UHD_PIN == null) RS.s = Math.min(RS.s, UHD_K[uhdTop()]); UHD_F.n = 0; UHD_F.stableAt = 0; }
+    else { RS.sMax = rsMaxFor(w, h); RS.s = RS.lock || Math.max(0.25, RS.sMax * RS_K[RS.idx]); }
     rndr.setSize(w, h);
     composer.setSize(w, h);
     rsApply();
-    PERF.n = 0;
+    PERF.n = 0; PERF.fn = 0; PERF.graceUntil = performance.now() + 6000;
     // labels are sized in vw: every measured box (the clash walk's L.w/L.h) is stale after a resize - one batched re-measure
     for (var i = 0; i < labels.length; i++) measureLater(labels[i]);
     flushLabelMeasureNow();
@@ -6712,6 +7607,7 @@
     BOOT.revealed = true; BOOT.tReveal = performance.now();
     var b = document.body; b.classList.add('nx-ready'); b.classList.remove('nx-boot');
     var q = SSE_Q.splice(0); q.forEach(function (a) { try { sse(a[0], a[1], a[2]); } catch (e) { } });
+
     setTimeout(function () { b.classList.remove('nx-ready'); }, 3200);       // the staggered reveal delays must not linger on later HUD fades
   }
   // compile every material's program up front (all objects, visible or not): at the reveal gate (after the data, the
@@ -6758,17 +7654,23 @@
                    // world position of bodies by id (devices: live pool position; guests: their star in the galaxy)
                    bodyPos: function (ids) { var out = {}; (ids || Object.keys(UNI.recs)).forEach(function (id) { var w = bodyWorld(id); if (w) out[id] = [+w.x.toFixed(3), +w.y.toFixed(3), +w.z.toFixed(3)]; }); return out; },
                    // projected screen px of bodies by id (null when behind the camera)
-                   project: function (ids) { cam.updateMatrixWorld(); var out = {}; (ids || Object.keys(UNI.recs)).forEach(function (id) { var w = bodyWorld(id); if (!w) return; w.project(cam); out[id] = w.z < 1 ? [+((w.x * 0.5 + 0.5) * innerWidth).toFixed(2), +((-w.y * 0.5 + 0.5) * innerHeight).toFixed(2)] : null; }); return out; },
+                   project: function (ids) { cam.updateMatrixWorld(); var out = {}; (ids || Object.keys(UNI.recs)).forEach(function (id) { var w = bodyWorld(id); if (!w) return; w.project(cam); out[id] = w.z < 1 ? [+((w.x * 0.5 + 0.5) * viewW()).toFixed(2), +((-w.y * 0.5 + 0.5) * viewH()).toFixed(2)] : null; }); return out; },
                    // a body's HOME slot (no orbit offset) in world space, at the frames' current eased radius (settled=false) or the
                    // radius they are easing toward (settled=true): the growth-stability probe compares these before/after an append
                    homePos: function (ids, settled) { var out = {}; (ids || Object.keys(UNI.recs)).forEach(function (id) { var w = homeWorld(id, settled); if (w) out[id] = [+w.x.toFixed(4), +w.y.toFixed(4), +w.z.toFixed(4)]; }); return out; },
-                   homeProject: function (ids, settled) { cam.updateMatrixWorld(); var out = {}; (ids || Object.keys(UNI.recs)).forEach(function (id) { var w = homeWorld(id, settled); if (!w) return; w.project(cam); if (w.z < 1) out[id] = [+((w.x * 0.5 + 0.5) * innerWidth).toFixed(3), +((-w.y * 0.5 + 0.5) * innerHeight).toFixed(3)]; }); return out; },
+                   homeProject: function (ids, settled) { cam.updateMatrixWorld(); var out = {}; (ids || Object.keys(UNI.recs)).forEach(function (id) { var w = homeWorld(id, settled); if (!w) return; w.project(cam); if (w.z < 1) out[id] = [+((w.x * 0.5 + 0.5) * viewW()).toFixed(3), +((-w.y * 0.5 + 0.5) * viewH()).toFixed(3)]; }); return out; },
                    sim: simSteps, motionAudit: motionAudit, SIM: function () { return SIM_T; },
                    // ---- performance QA (2026-10-05) ----
                    hold: function (v) { QA_HOLD = !!v; }, scene: scene, cam: cam, rndr: rndr, gradePass: gradePass, bloom: bloom,
                    PERF: PERF, RS: RS, BOOT: BOOT, READY: BOOT, LS: function () { return LS && { n: LS.n, W: LS.W, H: LS.H, fly: LS.fly.length, dropped: LS.dropped }; },
                    // pin the render scale (0 = adaptive again); returns the scale in effect
-                   lockScale: function (sc) { RS.lock = sc ? clamp(+sc, 0.25, 1) : 0; RS.s = RS.lock || Math.max(0.25, RS.sMax * RS_K[RS.idx]); RS.pending = true; return RS.s; },
+                   lockScale: function (sc) {
+                     if (UHD) {                         // UHD: pin the nearest rung (0 = adaptive again, from where it is)
+                       if (sc) { var bi = 0; UHD_K.forEach(function (k, i) { if (Math.abs(k - sc) < Math.abs(UHD_K[bi] - sc)) bi = i; }); UHD_PIN = UHD_K[bi]; uhdSet(bi, performance.now(), 'pin'); }
+                       else UHD_PIN = null;
+                       return RS.s;
+                     }
+                     RS.lock = sc ? clamp(+sc, 0.25, 1) : 0; RS.s = RS.lock || Math.max(0.25, RS.sMax * RS_K[RS.idx]); RS.pending = true; return RS.s; },
                    perfSnapshot: function () { return { s: RS.s, sMax: RS.sMax, idx: RS.idx, lock: RS.lock, p75: PERF.p75, ext: !!PERF.ext, steps: PERF.steps.slice(), cpu: JSON.parse(JSON.stringify(PERF.cpu)),
                      buf: [rndr.getContext().drawingBufferWidth, rndr.getContext().drawingBufferHeight], rt: [composer.renderTarget1.width, composer.renderTarget1.height],
                      bloom: [bloom.renderTargetBright.width, bloom.renderTargetBright.height], boot: { ready: Math.round(BOOT.tReady - BOOT.t0), reveal: Math.round((BOOT.tReveal || 0) - BOOT.t0) } }; } };
@@ -6779,6 +7681,11 @@
   window.NEXUS.TOUR = TOUR; window.NEXUS.ASP_SHOT = ASP_SHOT; window.NEXUS.probList = probList; window.NEXUS.pollTour = pollTour;
   window.NEXUS.testAspect = function (key, name) { D.mode = 'free'; D.pinStop = true; D.pinFree = true; freeGoto(key, name || ''); return aspOf(key) ? 'aspect ' + key : 'unknown ' + key + ' (fallback)'; };
   window.NEXUS.TVL = TVL;
+  // QA: the solo tour, the moments, the dark stages, the grade hooks, the stream profile
+  window.NEXUS.SOLO = SOLO; window.NEXUS.MOM = MOM; window.NEXUS.DK = DK; window.NEXUS.GR2 = GR2; window.NEXUS.WFX = WFX;
+  window.NEXUS.UHD = UHD ? { on: true, K: UHD_K, F: UHD_F, stats: uhdStats, pin: function () { return UHD_PIN; }, scale: uhdScale, view: function () { return [viewW(), viewH()]; } } : null;
+  window.NEXUS.BED = BED; window.NEXUS.LITE = LITE; window.NEXUS.FC = function () { return GR2.frame & 65535; };
+  window.NEXUS.BURN = BURN; window.NEXUS.CAMQ = CAMQ; window.NEXUS.P1 = P1;
   window.NEXUS.WALL = WALL; window.NEXUS.HUDR = HUDR; window.NEXUS.G2V2 = G2V2; window.NEXUS.ASP_PLATE = ASP_PLATE; window.NEXUS.BLK_SHOT = BLK_SHOT; window.NEXUS.SUN_HERO = SUN_HERO; window.NEXUS.BLK = BLK; window.NEXUS.plateCover = function (node) { var sh = D.toShot, g = galaxies[node]; return sh && g ? plateCover(g, sh) : null; };
   window.NEXUS.story = function () { var el = $('story'); return { cur: STORY.cur, dom: el ? el.textContent : '', on: !!(el && el.classList.contains('on')), n: STORY.shown }; };
   function homeWorld(id, settled) {

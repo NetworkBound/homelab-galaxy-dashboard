@@ -1737,5 +1737,287 @@
    ]
   ],
   "missing": []
+ },
+ "v3": {
+  "v": 3,
+  "date": "2026-12",
+  "spec": "additive v3 effect set (both screens)",
+  "generator": "numpy, seeded, 4x supersampled",
+  "rule": "additive: v1/v2 keys unchanged; a consumer that finds no v3 key keeps its v2 behaviour (no moment sprite, flat core)",
+  "conventions": "same as v2: display values for the LINEAR pipeline, straight alpha a = max(R,G,B) capped 0.92, rgb = hue; additive blend; flipbook cells row-major from the top-left, every cell black at its border; use _2k on the TV (4K), _1k on the wall and LITE; no mipmaps (LinearFilter), UV = (col + u) / cols, (row + v) / rows",
+  "fx": {
+   "supernova": {
+    "role": "alert",
+    "trigger": "new problem sev >= high on a host / guest; security CRITICAL",
+    "playback": "24 fps, once, 2.7 s",
+    "frames": 64,
+    "cols": 8,
+    "rows": 8,
+    "cell_px_2k": [
+     256,
+     256
+    ],
+    "lods": {
+     "2k": {
+      "file": "v3/fx/supernova_2k.png",
+      "px": [
+       2048,
+       2048
+      ],
+      "bytes": 2938545,
+      "vram_mib": 16.0
+     },
+     "1k": {
+      "file": "v3/fx/supernova_1k.png",
+      "px": [
+       1024,
+       1024
+      ],
+      "bytes": 1014082,
+      "vram_mib": 4.0
+     }
+    },
+    "blend": "additive",
+    "alpha": "straight",
+    "scale": 1.0
+   },
+   "flare": {
+    "role": "warning",
+    "trigger": "new problem sev warning; anchor bottom centre on the star limb, +y radial",
+    "playback": "24 fps, once, 2.0 s",
+    "frames": 48,
+    "cols": 8,
+    "rows": 6,
+    "cell_px_2k": [
+     256,
+     256
+    ],
+    "lods": {
+     "2k": {
+      "file": "v3/fx/flare_2k.png",
+      "px": [
+       2048,
+       1536
+      ],
+      "bytes": 471387,
+      "vram_mib": 12.0
+     },
+     "1k": {
+      "file": "v3/fx/flare_1k.png",
+      "px": [
+       1024,
+       768
+      ],
+      "bytes": 222906,
+      "vram_mib": 3.0
+     }
+    },
+    "blend": "additive",
+    "alpha": "straight",
+    "scale": 1.0
+   },
+   "comet": {
+    "role": "visitor",
+    "trigger": "new web viewer session (audience viewers_5m rises); head at u 0.82 moving +u",
+    "playback": "24 fps, loop while in flight",
+    "frames": 32,
+    "cols": 4,
+    "rows": 8,
+    "cell_px_2k": [
+     512,
+     128
+    ],
+    "lods": {
+     "2k": {
+      "file": "v3/fx/comet_2k.png",
+      "px": [
+       2048,
+       1024
+      ],
+      "bytes": 815745,
+      "vram_mib": 8.0
+     },
+     "1k": {
+      "file": "v3/fx/comet_1k.png",
+      "px": [
+       1024,
+       512
+      ],
+      "bytes": 375306,
+      "vram_mib": 2.0
+     }
+    },
+    "blend": "additive",
+    "alpha": "straight",
+    "scale": 1.0
+   },
+   "shockwave": {
+    "role": "recovery",
+    "trigger": "backup run finished ok; problem resolved; host back up (tint <= 35 %)",
+    "playback": "24 fps, once, 1.3 s",
+    "frames": 32,
+    "cols": 8,
+    "rows": 4,
+    "cell_px_2k": [
+     256,
+     256
+    ],
+    "lods": {
+     "2k": {
+      "file": "v3/fx/shockwave_2k.png",
+      "px": [
+       2048,
+       1024
+      ],
+      "bytes": 480958,
+      "vram_mib": 8.0
+     },
+     "1k": {
+      "file": "v3/fx/shockwave_1k.png",
+      "px": [
+       1024,
+       512
+      ],
+      "bytes": 188354,
+      "vram_mib": 2.0
+     }
+    },
+    "blend": "additive",
+    "alpha": "straight",
+    "scale": 1.0
+   },
+   "warp": {
+    "role": "spike",
+    "trigger": "lane rate > 3x its 10-min median; scrolls +u along the lane",
+    "playback": "30 fps, loop, <= 1 bar",
+    "frames": 16,
+    "cols": 1,
+    "rows": 16,
+    "cell_px_2k": [
+     1024,
+     64
+    ],
+    "lods": {
+     "2k": {
+      "file": "v3/fx/warp_2k.png",
+      "px": [
+       1024,
+       1024
+      ],
+      "bytes": 181916,
+      "vram_mib": 4.0
+     },
+     "1k": {
+      "file": "v3/fx/warp_1k.png",
+      "px": [
+       512,
+       512
+      ],
+      "bytes": 119668,
+      "vram_mib": 1.0
+     }
+    },
+    "blend": "additive",
+    "alpha": "straight",
+    "scale": 1.0
+   },
+   "ignition": {
+    "role": "new device",
+    "trigger": "first-seen device / new guest; last frame = steady star hand-off",
+    "playback": "24 fps, once, 1.7 s",
+    "frames": 40,
+    "cols": 8,
+    "rows": 5,
+    "cell_px_2k": [
+     256,
+     256
+    ],
+    "lods": {
+     "2k": {
+      "file": "v3/fx/ignition_2k.png",
+      "px": [
+       2048,
+       1280
+      ],
+      "bytes": 391546,
+      "vram_mib": 10.0
+     },
+     "1k": {
+      "file": "v3/fx/ignition_1k.png",
+      "px": [
+       1024,
+       640
+      ],
+      "bytes": 171411,
+      "vram_mib": 2.5
+     }
+    },
+    "blend": "additive",
+    "alpha": "straight",
+    "scale": 1.0
+   },
+   "corelive": {
+    "role": "ambient",
+    "trigger": "host core photosphere (replaces the flat disc), disc radius 0.62 of the cell",
+    "playback": "12 fps, loop 2 s",
+    "frames": 24,
+    "cols": 6,
+    "rows": 4,
+    "cell_px_2k": [
+     256,
+     256
+    ],
+    "lods": {
+     "2k": {
+      "file": "v3/fx/corelive_2k.png",
+      "px": [
+       1536,
+       1024
+      ],
+      "bytes": 473045,
+      "vram_mib": 6.0
+     },
+     "1k": {
+      "file": "v3/fx/corelive_1k.png",
+      "px": [
+       768,
+       512
+      ],
+      "bytes": 194152,
+      "vram_mib": 1.5
+     }
+    },
+    "blend": "additive",
+    "alpha": "straight",
+    "scale": 1.0
+   },
+   "reveal": {
+    "file": "v3/fx/reveal.png",
+    "px": [
+     1024,
+     1024
+    ],
+    "bytes": 337170,
+    "kind": "L",
+    "use": "wake reveal: pixel shows when uReveal >= value/255 (LinearFilter, no mips)"
+   },
+   "bluenoise": {
+    "file": "v3/fx/bluenoise.png",
+    "px": [
+     128,
+     128
+    ],
+    "bytes": 65790,
+    "kind": "RGBA",
+    "use": "camera-safe dither: add (v/255 - 0.5) / 255 * 1.5 before the 8-bit write; NearestFilter, RepeatWrapping, offset per frame"
+   }
+  },
+  "files": 16,
+  "bytes": 8441981,
+  "mb": 8.05,
+  "vram_mib": {
+   "wall_1k_all": 16.0,
+   "tv_2k_all": 64.0
+  }
  }
 }

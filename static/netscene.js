@@ -185,6 +185,25 @@
   var T_HOLD = 2 * T_BAR;               // s dwell at a focused stop (3.2 s at 150)
   var T_HOLD_OVER = 3 * T_BAR;          // s dwell at the overview (4.8 s at 150)
   var T_TRAVEL = T_BAR;                 // every leg is one bar (1.6 s at 150)
+  /* The reel (?reel=1, parsed by motion.js: NB_MOTION.reel) is the same tour engine
+     with a short list of the best stops, 2-bar legs and longer holds - still on the beat grid, still published
+     through lightstate (travel_s / hold_s), so the TV and the lights follow it like any other lap.
+     LEGQ shapes every leg and hold (NETSCENE.legQ, tunable live for QA):
+       lead / leadMax  the leg's path finishes this fraction of the bar (capped, s) BEFORE the scheduled arrival,
+                       so the spring-followed camera lands ON the downbeat instead of ~0.4 s after it
+       k               how eased the path parameter is (0 linear .. 1 smoothstep); the follow spring already rounds
+                       the start, so a half-eased path uses the whole bar instead of whipping through its middle
+       kAuto           1 = legs that turn the view a long way ease less (legTurn: none from 110 deg)
+       gaze            the look-at reaches the destination at this fraction of the leg (was 0.5: a whip pan)
+       pan             1 = the view DIRECTION turns from the old shot's to the new shot's on the leg's own ease (one
+                       monotonic pan: the least angular speed the two shots allow); 0 = the look POINT slides from
+                       the old subject to the new (the look-at swings far more than the shots differ whenever the
+                       path passes near it: 170-190 deg/s on the long dollies)
+       push / arc      per second of hold: a slow push-in and a one-way arc about the subject (saturating ~8 s) */
+  var REEL = (window.NB_MOTION && window.NB_MOTION.reel) || null;
+  var LEGQ = { lead: 0.25, leadMax: 0.4, k: 0.5, gaze: 0.8, pan: 1, kAuto: 1, push: 0.008, arc: 0.006, flipNow: false };
+  if (window.NB_MOTION && window.NB_MOTION.reduced) { LEGQ.push = 0; LEGQ.arc = 0; }          // prefers-reduced-motion: no push-in, no arc while holding
+  var REEL_KEEP = /^(over:0$|wan$|fabric$|stream:|host:|asp:(web|ai|media)$)/;
   var T_SWAY = 0.045;                   // rad azimuth sway while holding a stop
   var T_SWAY_PERIOD = 29;               // s period of that sway (1.6x)
   var ECO_WIDE = 1.22;                  // pull every focused stop back: show the
@@ -301,7 +320,7 @@
     NS.LBL_LAYER = LBL_LAYER;
     /* the scene-text toolkit, shared with the overlay files (universe stubs,
        traffic streams, flows, exosphere): one typeface, one painter */
-    NS.shortName = shortName; NS.textLabel = textLabel; NS.textRect = spriteRect;
+    NS.shortName = shortName; NS.cleanName = cleanName; NS.textLabel = textLabel; NS.textRect = spriteRect;
     NS.mutedAccent = mutedAccent; NS.STATUS_INK = STATUS_INK; NS.sysName = sysName;
     NS.b3dCreate = b3dCreate;
     /* QA: visible scene text overlapping each other or a HUD panel, in px.
@@ -637,7 +656,7 @@
      sentence case with the usual acronyms kept upper case */
   var ACRO = { gpu: 'GPU', nas: 'NAS', nvr: 'NVR', udm: 'UDM', usw: 'USW', ai: 'AI', dns: 'DNS', vpn: 'VPN',
                wan: 'WAN', lan: 'LAN', pve: 'PVE', 'sd-wan': 'SD-WAN', pbs: 'PBS', tv: 'TV', av: 'AV',
-               ldap: 'LDAP', ha: 'HA', snmp: 'SNMP', bgp: 'BGP', api: 'API', db: 'DB', gw: 'gateway', vm: 'VM', ups: 'UPS', nfs: 'NFS', ssh: 'SSH' };
+               ldap: 'LDAP', ha: 'HA', snmp: 'SNMP', bgp: 'BGP', api: 'API', db: 'DB', gw: 'gateway', vm: 'VM', ups: 'UPS', nfs: 'NFS', ssh: 'SSH', idrac: 'iDRAC' };
   function sysName(sy) {
     if (!sy) return '';
     var raw = String(sy.short || sy.label || String(sy.id || '').replace(/^sys:/, ''));
@@ -797,6 +816,10 @@
         if (u.qf === QP.frames - 1) {
           var ddx = px - u.qx, ddy = py - u.qy;
           if (ddx || ddy) QP.moves++;
+          /* a SNAP is a one-frame change of the step itself (> 14 px against the previous frame's
+             step) on a name that is visibly painted - fast but smooth travel does not count */
+          if (Math.abs(ddx - (u.qlx || 0)) + Math.abs(ddy - (u.qly || 0)) > 14 && op2 > 0.3 && u.qlf === QP.frames - 1 && NS.tour) { QP.jumps = (QP.jumps || 0) + 1; if (QP.jw) QP.jw.push(u.txt + '|' + Math.round(ddx - (u.qlx || 0)) + ',' + Math.round(ddy - (u.qly || 0)) + '|' + NS.tour.phase + '|' + (NS.tour.stops[NS.tour.idx] || {}).key); }
+          u.qlx = ddx; u.qly = ddy; u.qlf = QP.frames;
           /* a reversal within 8 frames of the last step = shimmer, not a slow sway turning */
           if (((ddx && u.qdx && ddx * u.qdx < 0 && QP.frames - (u.qfx || 0) <= 8)) || ((ddy && u.qdy && ddy * u.qdy < 0 && QP.frames - (u.qfy || 0) <= 8))) { QP.rev++; if (QP.who) QP.who[u.txt + '|' + (u.l2d || '') + '|' + NS.tour.phase] = (QP.who[u.txt + '|' + (u.l2d || '') + '|' + NS.tour.phase] || 0) + 1; }
           if (ddx) { u.qdx = ddx; u.qfx = QP.frames; } if (ddy) { u.qdy = ddy; u.qfy = QP.frames; }
@@ -3187,12 +3210,22 @@
     for (var i = 0; i < a.length; i++) if (a[i].key === key) return a[i];
     return null;
   }
+  /* /api/tour is also THE problem list of both screens. It is fetched on the TV's wall-clock beat
+     (TOUR_SYNC_MS, offset TOUR_SYNC_OFF_MS: nexus.js pollTour; tour.py builds one body per 5 s slot), so the two pages
+     count from the same answer in the same second. NS.tourLast keeps the last good answer through any outage (the
+     Problems panel marks it stale by its age, hero.js feedState); only a 404 drops it. The aspect stops still retire
+     after three failed polls, as before. */
+  var TOUR_SYNC_MS = 10000, TOUR_SYNC_OFF_MS = 1500;
   function tourDataPoll() {
     var sig = '', fails = 0;
     function resig() {
       var s = tourAspects().map(function (a) { return a.key + '@' + a.anchor + '>' + a.after; }).join('|');
       if (s !== sig) { sig = s; NS.tourDirty = true; }
     }
+    function beat() { var now = Date.now(); return TOUR_SYNC_MS - ((now - TOUR_SYNC_OFF_MS) % TOUR_SYNC_MS + TOUR_SYNC_MS) % TOUR_SYNC_MS; }
+    function told() { try { window.dispatchEvent(new Event('nb-tour')); } catch (e) { } }
+    // the aspect stops retire after ~90 s without an answer (three of the old 30 s polls), not after three 10 s beats
+    function retire() { return fails >= 3 && (!NS.tourAt || Date.now() - NS.tourAt > 3 * TOUR_POLL_MS); }
     function once() {
       /* facts and ts change on every poll and are read in place (NS.aspectOf); the
          tour is re-planned only when the SET / ORDER of aspects or an anchor / after
@@ -3204,11 +3237,12 @@
       }).then(function (j) {
         var ok = j && typeof j === 'object' && !j.gone;
         fails = ok ? 0 : fails + 1;
-        if (ok) NS.tourData = j;
-        else if ((j && j.gone) || fails >= 3) NS.tourData = null;
-        resig();
-      }).catch(function () { fails++; if (fails >= 3) { NS.tourData = null; resig(); } })
-        .then(function () { setTimeout(once, fails > 2 ? 4 * TOUR_POLL_MS : TOUR_POLL_MS); });
+        if (ok) { NS.tourData = j; NS.tourAt = Date.now(); NS.tourLast = j; NS.tourLastAt = NS.tourAt; NS.tourGone = false; }
+        else if ((j && j.gone) || retire()) NS.tourData = null;
+        if (j && j.gone) { NS.tourLast = null; NS.tourGone = true; }
+        resig(); told();
+      }).catch(function () { fails++; if (retire()) { NS.tourData = null; resig(); } told(); })
+        .then(function () { setTimeout(once, beat()); });
     }
     once();
   }
@@ -3358,6 +3392,12 @@
     stopSafeX(st, { _x: _p3.x, _y: _p3.y, _z: _p3.z }, P3_X0, P3_X1);
   }
   function finishTour(stops) {
+    if (REEL) {                           // the reel: the best stops only (one stream ride), longer holds
+      var seenS = false, keep = stops.filter(function (st) { var k = String(st.key || ''); if (!REEL_KEEP.test(k)) return false; if (st.stream) { if (seenS) return false; seenS = true; } return true; });
+      if (keep.length >= 3) stops = keep;
+      stops.forEach(function (st) { st.hold = (st.list && !st.stream ? REEL.holdBars : REEL.wideBars) * T_BAR; });
+    }
+    for (var di = 0; di < stops.length; di++) stops[di]._dr = di % 2 ? -1 : 1;
     stops.forEach(p3Frame);
     var prev = NS.tour;
     NS.tour = { stops: stops, idx: 0, next: 0, phase: 'hold', t0: NS.t, tHold: NS.t,
@@ -3444,9 +3484,12 @@
       dist = (OVE.c ? OVE.d : NS.fitDist) * (1.03 + 0.05 * Math.sin(e * 6.2832 / 127));
       c = E.c || NS.center; el = E.el;  // overview framing is verified at OV.el: no drift
     } else {
-      az = st.az + T_SWAY * Math.sin(e * 6.2832 / T_SWAY_PERIOD);
+      /* every hold is a shot, not a park - a slow push-in and a one-way arc (its side alternates
+         stop to stop, st._dr) on top of the sway; both are 0 at e = 0, so the leg still ends exactly on this pose */
+      var ed = e > 0 ? 8 * (1 - Math.exp(-e / 8)) : 0, dr = st._dr || 1;
+      az = st.az + dr * (T_SWAY * Math.sin(e * 6.2832 / T_SWAY_PERIOD) + LEGQ.arc * ed);
       el = (st.el || CAM_EL) + 0.012 * Math.sin(e * 6.2832 / 41);
-      dist = st.dist * (1 + 0.015 * Math.sin(e * 6.2832 / 23));
+      dist = st.dist * (1 + 0.015 * Math.sin(e * 6.2832 / 23)) * (1 - LEGQ.push * ed);
       c = st.c;
     }
     /* arrive ~2% wide and settle over the first ~2 s of the hold (the leg's own push-in
@@ -3467,7 +3510,8 @@
      each handover. A second-order follow keeps velocity continuous through
      every phase change and the step is exact for any dt (fps-independent).
      One stiffness for every phase, so there is no gain switch either. */
-  var CAM_W = 4.5;                       // rad/s; lag 2/w = 0.44 s behind a moving target
+  var CAM_W = 6;                         // rad/s; lag 2/w = 0.33 s behind a moving target (was 4.5:
+                                         // with the leg's lead, LEGQ, the camera is 96 % home on the downbeat, was 85 %)
   /* exact step of x'' = -2w x' - w^2 (x - g(t)) for a target moving LINEARLY
      from g0 to g1 over dt (the tour path is sampled once a frame, so this is
      exact up to the path's own curvature: ~1e-3 u between 24 and 60 fps) */
@@ -3674,6 +3718,17 @@
     return null;
   };
   function legRamp(s) { var w = s + 0.25 * s * (1 - s); return w * w * w * (w * (w * 6 - 15) + 10); }
+  function legEase(s, q) { return s + LEGQ.k * (q == null ? 1 : q) * (s * s * (3 - 2 * s) - s); }   // the camera path's parameter (see LEGQ)
+  /* how much of that ease a leg can afford: all of it while the two shots are < 60 deg apart, none from 110 deg (an
+     eased parameter bunches the turn into the middle of the bar; a big turn in one bar needs the whole bar) */
+  var _lq = new THREE.Vector3(), _lq2 = new THREE.Vector3();
+  function legTurn(TR, D, Dt) {
+    _lq.subVectors(TR.T0, TR.P0).normalize(); _lq2.subVectors(Dt, D).normalize();
+    var th = Math.acos(Math.max(-1, Math.min(1, _lq.dot(_lq2)))) * 57.2958;
+    TR.legK = Math.max(0, Math.min(1, (110 - th) / 50));
+    return th;
+  }
+  function legLead(T) { return Math.min(LEGQ.leadMax, LEGQ.lead * T); }
   function stopHub(st) {
     var k = st && st.key || '';
     if (k.indexOf('host:') === 0) return k.slice(5);
@@ -3760,8 +3815,11 @@
     }
   }
   var _lp = new THREE.Vector3();
+  var _lv = new THREE.Vector3();
   function legPath(TR, s, D, Dt) {
-    var e = legRamp(s), mv = TR.move || 'glide', L = TR.leg || {}, bump = Math.sin(Math.PI * e);
+    var e = legEase(s, LEGQ.kAuto ? TR.legK : 1), mv = TR.move || 'glide', L = TR.leg || {}, bump = Math.sin(Math.PI * e);
+    var pan = mv === 'stream' ? 0 : LEGQ.pan, y1 = 0, p1 = 0, l1 = 0;
+    if (pan > 0) { _lv.subVectors(Dt, D); l1 = _lv.length(); y1 = Math.atan2(_lv.x, _lv.z); p1 = Math.asin(Math.max(-1, Math.min(1, _lv.y / (l1 || 1)))); }
     var eT = legRamp(Math.min(1, s / 0.82));
     var roll = 0;
     if (mv !== 'stream' && L.c1) {
@@ -3770,7 +3828,9 @@
       var u = e, iu = 1 - u;
       _lp.copy(TR.P0).multiplyScalar(iu * iu * iu).addScaledVector(L.c1, 3 * iu * iu * u).addScaledVector(L.c2, 3 * iu * u * u).addScaledVector(D, u * u * u);
       D.copy(_lp);
-      eT = legRamp(Math.min(1, s / 0.5));
+      /* the gaze takes LEGQ.gaze of the leg on a plain smoothstep (was 50 % on the steeper ramp:
+         up to 190 deg/s of pan on a 1-bar leg; the cap is 90) */
+      eT = Math.min(1, s / LEGQ.gaze); eT = eT * eT * (3 - 2 * eT);
     } else if (mv === 'slingshot' || mv === 'orbit' || mv === 'swoop') {
       var a = L.a0 + L.da * e;
       var r = L.r0 + (L.r1 - L.r0) * e, h = L.h0 + (L.h1 - L.h0) * e;
@@ -3796,6 +3856,14 @@
     }
     (L.dt || (L.dt = new THREE.Vector3())).copy(Dt);      // the destination's look point (the trail's goal)
     Dt.lerpVectors(TR.T0, Dt, eT);
+    if (pan > 0 && l1 > 0) {
+      _lv.subVectors(TR.T0, TR.P0);
+      var l0 = _lv.length() || 1, y0 = Math.atan2(_lv.x, _lv.z), p0 = Math.asin(Math.max(-1, Math.min(1, _lv.y / l0)));
+      var dy = y1 - y0; dy -= 6.283185307 * Math.round(dy / 6.283185307);            // the short way round
+      var yw = y0 + dy * e, pt = p0 + (p1 - p0) * e, ln = l0 * Math.pow(l1 / l0, e), cp = Math.cos(pt);
+      _lv.set(Math.sin(yw) * cp, Math.sin(pt), Math.cos(yw) * cp).multiplyScalar(ln).add(D);
+      if (pan >= 1) Dt.copy(_lv); else Dt.lerp(_lv, pan);
+    }
     NS.legRoll = 0 * roll;              // no roll - the tilt read as the wall twitching
     NS.legS = s;
   }
@@ -3874,9 +3942,9 @@
         TR.P0.copy(NS.cam.position); TR.T0.copy(NS.ctrl.target);
         tourPose(nx, 0, TP.pos, TP.tgt);
         var dTrav = TP.pos.distanceTo(TR.P0);
-        TR.travelT = T_TRAVEL;                    // one bar, whatever the distance: arrivals stay on the downbeat
+        TR.travelT = T_TRAVEL * (REEL ? REEL.legBars : 1);   // one bar, whatever the distance: arrivals stay on the downbeat (the reel: two)
         TR.arcH = Math.min(110, 26 + dTrav * 0.14);  // crane-shot rise, scales with leg
-        legPlan(TR, st, nx, TP.pos, TP.tgt);
+        legPlan(TR, st, nx, TP.pos, TP.tgt); legTurn(TR, TP.pos, TP.tgt);
         setTourText('Tour: ' + nx.name);
       }
     } else {                                       // travel
@@ -3895,7 +3963,7 @@
         setLegHandover(dst);
       }
       tourPose(dst, 0, TP.pos, TP.tgt);
-      legPath(TR, sR, TP.pos, TP.tgt);
+      legPath(TR, Math.min(1, e / (TR.travelT - legLead(TR.travelT))), TP.pos, TP.tgt);   // the path leads the bar (LEGQ)
       glide(dt);
       if (e >= TR.travelT) {
         var tArr = TR.t0 + TR.travelT;           // scheduled arrival (see departure)
@@ -4056,6 +4124,38 @@
     NS.darkEnter = darkEnter; NS.wakeBegin = wakeBegin; NS.tourGate = tourGate;
     NS.stopSubject = stopSubject; NS.screenOf = screenOf; NS.wakeTick = wakeTick;
     NS.T_BAR = T_BAR; NS.T_BEAT = T_BEAT;
+    NS.legQ = LEGQ; NS.reel = REEL;
+    /* QA: fly every leg of the current list off-screen (pure maths, the real legPlan / legPath /
+       spring at 60 fps) and report, per leg: the peak view-direction rate (deg/s), how far from home the camera
+       is on the downbeat (fraction of the leg) and when it has visibly started (5 % of the way, s).
+       o = {T, w, ...LEGQ keys} overrides the bar / the spring / LEGQ for a sweep; the last column is the angle
+       between the two shots (deg). */
+    NS.qaLegSim = function (o) {
+      o = o || {}; var TR0 = NS.tour; if (!TR0 || !TR0.stops.length) return null;
+      var sv = { n: LEG.n, last: LEG.last, roll: NS.legRoll, s: NS.legS }, sq = {}, k0;
+      for (k0 in o) if (LEGQ[k0] !== undefined) { sq[k0] = LEGQ[k0]; LEGQ[k0] = o[k0]; }
+      var w = o.w || CAM_W, T = o.T || T_TRAVEL * (REEL ? REEL.legBars : 1), dt = 1 / 60, out = [], V = THREE.Vector3;
+      var TR = { P0: new V(), T0: new V(), stops: TR0.stops, leg: null, move: '', moveDir: 1, arcH: 0 };
+      var cp = new V(), ct = new V(), vp = new V(), vt = new V(), gp = new V(), gt = new V(), D = new V(), Dt = new V(), d0 = new V(), d1 = new V(), E = new V();
+      for (var i = 0; i < TR0.stops.length; i++) {
+        var a = TR0.stops[i], b = TR0.stops[(i + 1) % TR0.stops.length];
+        tourPose(a, NS.holdFor(a), cp, ct); TR.P0.copy(cp); TR.T0.copy(ct); gp.copy(cp); gt.copy(ct); vp.set(0, 0, 0); vt.set(0, 0, 0);
+        tourPose(b, 0, D, Dt); E.copy(D); var len = Math.max(1, D.distanceTo(cp));
+        TR.arcH = Math.min(110, 26 + len * 0.14); legPlan(TR, a, b, D, Dt); var th = Math.round(legTurn(TR, D, Dt));
+        var mx = 0, t5 = -1, home = 0; d0.subVectors(ct, cp).normalize();
+        for (var e = dt; e < T + 0.8; e += dt) {
+          if (e < T) { tourPose(b, 0, D, Dt); legPath(TR, Math.min(1, e / (T - legLead(T))), D, Dt); } else tourPose(b, e - T, D, Dt);
+          springVec(cp, vp, gp, D, w, dt); springVec(ct, vt, gt, Dt, w, dt); gp.copy(D); gt.copy(Dt);
+          d1.subVectors(ct, cp).normalize(); var r = Math.acos(Math.max(-1, Math.min(1, d0.dot(d1)))) * 57.2958 / dt; d0.copy(d1); if (r > mx) mx = r;
+          if (t5 < 0 && cp.distanceTo(TR.P0) > 0.05 * len) t5 = e;
+          if (!home && e >= T) home = cp.distanceTo(D) / len;
+        }
+        out.push([b.key, TR.move, Math.round(len), Math.round(mx), Math.round(home * 1000) / 1000, Math.round(t5 * 100) / 100, th]);
+      }
+      for (k0 in sq) LEGQ[k0] = sq[k0];
+      LEG.n = sv.n; LEG.last = sv.last; NS.legRoll = sv.roll; NS.legS = sv.s;
+      return out;
+    };
     NS.qaMotion = function () { return NS_MQ ? NS_MQ.legs.map(function (l) { return [l.ph, l.to, Math.round(l.max), l.n]; }) : []; };
     NS.wakeState = function () { return { on: WK.on, pending: WK.pending, t0: WK.t0, revealEnd: WK.revealEnd, until: WK.until, n: WK.n, done: WK.done, phase: NS.phase }; };
     /* QA: depart now (the hold branch sees its time as up on the next frame) */
@@ -4372,7 +4472,7 @@
           var r = wp ? spriteRect(CL, wp.x, wp.y, wp.z, fs)
                      : spriteRect(CL, CL.position.x, CL.position.y, CL.position.z, fs);
           if (!r) { CL.visible = false; CL.userData.hidden = true; CL.userData.lpFrame = t; continue; }
-          var clash = false;
+          var clash = false, thinHit = false;
           /* a name sliced by the screen edge ("D · 88", "b/s") reads as a
              glitch, not information: only whole labels inside the frame */
           /* (sprite canvases are wider than their text: judge the middle 70 %) */
@@ -4392,7 +4492,7 @@
           /* contracts 9.4: in flight the scene's text thins to the subject's few -
              hub and galaxy names and the aspect subject; rates, streams, flow notes
              and leaf names step back until the last fifth of the leg */
-          if (thinNow && cand[ci].rank >= 2 && cand[ci].score < 1e5) clash = true;
+          if (thinNow && cand[ci].rank >= 2 && cand[ci].score < 1e5) { clash = true; thinHit = true; }
           /* leaves keep a wider berth (10 px) so a name never kisses its neighbour */
           var padNow = cand[ci].rank === 3 ? 8 : LBL_PAD;
           for (var kj = 0; kj < kept.length; kj++) {
@@ -4411,7 +4511,11 @@
              arc) tries them in order before giving up; the winner becomes its
              position, so the next frame tries it first and nothing flickers */
           var ALT = CL.userData.alts;
-          if (clash && ALT && !wp) {
+          /* (1) a label thinned for the flight stays thinned - the alternative spots used to
+             bring it straight back at the arc's apex, which read as a jump in mid-leg; (2) a label that is
+             painted never changes spot in one frame: it fades out where it is (renderOverlay, ~0.2 s), then
+             takes the free spot and fades back in */
+          if (clash && ALT && !wp && !thinHit) {
             for (var ai = 0; ai < ALT.length && clash; ai++) {
               var ap = ALT[ai], r2 = spriteRect(CL, ap.x, ap.y, ap.z, fs);
               if (!r2) continue;
@@ -4420,7 +4524,10 @@
                 var K3 = kept[kk];
                 if (!(r2.x1 + padNow < K3.x0 || K3.x1 + padNow < r2.x0 || r2.y1 + padNow < K3.y0 || K3.y1 + padNow < r2.y0)) ok2 = false;
               }
-              if (ok2) { CL.position.copy(ap); r = r2; clash = false; }
+              if (ok2) {
+                if (!LEGQ.flipNow && CL.userData.pa > 0.03 && Math.abs(r2.x0 - r.x0) + Math.abs(r2.y0 - r.y0) > 6) break;
+                CL.position.copy(ap); CL.userData.altI = ai; if (CL.userData.hp) CL.userData.hp.copy(ap); r = r2; clash = false;
+              }
             }
           }
           CL.userData.hidden = clash; CL.userData.lpFrame = t;
@@ -4430,7 +4537,10 @@
              once a second, so it never flickers); if both sides are taken it stays hidden. */
           var hubN = CL.userData.focN;
           if (clash && cand[ci].rank === 0 && hubN && hubN._ub && hubN._ub.hub && hubN._lbl === CL
-              && !(hubN._lflipT > t - 1) ) { hubN._lflip = !hubN._lflip; hubN._lflipT = t; }
+              && !(hubN._lflipT > t - 1)
+              /* the flip moves the name ~34 px in one frame, so it waits until the paint alpha has
+                 faded the name out (renderOverlay, ~0.2 s) - it used to jump at full opacity (the "Network core" snap) */
+              && (LEGQ.flipNow || !(CL.userData.pa > 0.03))) { hubN._lflip = !hubN._lflip; hubN._lflipT = t; }
           if (clash) {
             CL.material.opacity = 0; CL.visible = false;
             var hx = cand[ci].hot;

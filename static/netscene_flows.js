@@ -524,6 +524,11 @@
     s = String(s == null ? '' : s);
     return s.length > n ? s.slice(0, n - 1) + '…' : s;
   }
+  // an IPv4 / IPv6 / MAC address, also one clipped by shortName above ("2001:db8:…") or with a " ×3" count
+  function isAddrName(s) {
+    s = String(s || '').replace(/\s+×\d+$/, '').replace(/…$/, '');
+    return /^\d{1,3}(\.\d{1,3}){1,3}\.?$/.test(s) || /^[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,}$/i.test(s) || /^([0-9a-f]{2}[:-]){2,5}[0-9a-f]{0,2}$/i.test(s);
+  }
   /* best displayable name for an external remote: a real hostname beats an
      IP; an ntopng-identified service (the "<service>" half of an L7 name such
      as "TLS.<service>", or an AS name like Cloudflare) beats both */
@@ -637,7 +642,12 @@
           : nMem + ' peers';
       }
       var NSs = ns(), sh = NSs && NSs.shortName ? NSs.shortName : function (x) { return x; };
-      srcName = sh(srcName) || srcName; dstName = sh(dstName) || dstName;
+      /* never an address on screen (the old-graph fallback showed "Gatus → <address>"): an address-only remote is
+         "Internet", an address-only internal end has no name to give, so the flow keeps its arc but loses the label */
+      var sA = isAddrName(srcName), dA = isAddrName(dstName);
+      srcName = sA ? (g.internal || g.ws !== 'src' ? '' : 'Internet') : (sh(srcName) || srcName);
+      dstName = dA ? (g.internal || g.ws === 'src' ? '' : 'Internet') : (sh(dstName) || dstName);
+      if (!srcName || !dstName) { sp.userData.entry = null; sp.visible = false; continue; }
       sp.userData.entry = { flowIdx: g.best, bps: g.bps };
       sp.userData.setText(srcName + ' \u2192 ' + dstName, fmtBps(g.bps));
       g.members.forEach(function (mi) { FL.labeledIdx[mi] = true; });

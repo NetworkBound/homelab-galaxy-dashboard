@@ -755,11 +755,69 @@
   var G2 = { base: '/static/assets/galaxy2/', man: null, tex: {}, ok: {}, bad: {}, done: false, pending: 0 };
   var G2_WIDE = /[?&]widek=off/.test(location.search) ? 0 : 0.35;
   var G2_SPIN = 0.0035;                 // rad/s: one turn in ~30 min, alive but calm
+  /* LOOK2: the asset plates "developed" like a deep-sky photograph: a contrast expansion on
+     the light a texel emits (arm crests and knots climb into HDR, the haze between the arms falls away), a vibrance lift,
+     and a compact nucleus several times brighter than white inside a dimmed, warmed bulge (the de-clipped v2 plates have a
+     broad tan middle: it read as a sandy blob with no hot centre). A few ALU per fragment on quads that were one fetch;
+     ?look2=off draws the plate as before, NETUNI.look2(0|1) flips it live for same-instant A/B frames. */
+  var G2L = { on: Q.look2 === 'off' ? 0 : 1, piv: +Q.l2piv || 0.25, g: +Q.l2g || 0.6, kmax: +Q.l2kmax || 1.4, sat: +Q.l2sat || 1.4,
+              nuc: Q.l2nuc != null ? +Q.l2nuc : 0.6, nucR: +Q.l2nucr || 0.022, dip: Q.l2dip != null ? +Q.l2dip : 0.35, dipR: +Q.l2dipr || 0.12, warm: Q.l2warm != null ? +Q.l2warm : 0.25, warmR: 0.2,
+              white: Q.l2white != null ? +Q.l2white : 0.7, csat: +Q.l2csat || 1.0 };
+  var U_G2L = { value: G2L.on }, U_G2DEV = { value: new THREE.Vector4() }, U_G2NUC = { value: new THREE.Vector4() }, U_G2WARM = { value: new THREE.Vector4() };
+  function g2LookSync() {
+    U_G2L.value = G2L.on; U_G2DEV.value.set(1 / G2L.piv, G2L.g, G2L.kmax, G2L.sat);
+    U_G2NUC.value.set(G2L.nuc, 1 / (G2L.nucR * G2L.nucR), G2L.dip, 1 / (G2L.dipR * G2L.dipR)); U_G2WARM.value.set(G2L.warm, 1 / (G2L.warmR * G2L.warmR), G2L.white, G2L.csat);
+  }
+  g2LookSync();
+  /* PLATES v4: re-baked host plates with the nucleus IN the plate (a gold bulge rising to a
+     compact white-hot core, deeper dust lanes, colour on the arms), listed as discs[<sys>].v4 in the galaxy2 manifest;
+     OPT-IN with ?plates=v4 (A/B: no visible gain on the wall), so the default stays v2. Over a v4 plate the LOOK2 nucleus / dip / burn-out terms are off (uL2Bk = 1: the
+     plate carries them) (the warm push stays: halving it read yellow-olive on the TV). FG LAYER: discs[<sys>].v4.fg is a sparse plate of the same galaxy's
+     young knots (clusters + HII), drawn as a second quad lifted off the disc plane (parallax on camera moves) and turning
+     a little faster inside than outside (differential rotation, two crossfaded flow phases so it never winds up). The
+     layer only adds (weight ?fgw=, 0.35); ?fgsub= lets the plate give that light up under it (that showed dark rings, so 0). ?fg=off (or
+     NETUNI.fg(0)) drops the layer and the subtraction: two texture fetches per plate texel and one extra quad per host. */
+  var FG = { on: Q.fg === 'off' ? 0 : 1, lift: +Q.fglift || 0.03, w: Q.fgw != null ? +Q.fgw : 0.35, sub: Q.fgsub != null ? +Q.fgsub : 0, shear: +Q.fgshear || 0.03, per: +Q.fgper || 24 };
+  /* the LOOK2 nucleus over a v4 plate (as nexus.js V4L): x radial nucleus kept, y dip kept, z plate-keyed HDR boost, w radial
+     burn-out kept; NETUNI.v4look({...}) live. ?v4nuc= ?v4dip= ?v4hx= ?v4burn= */
+  var V4L = { nuc: Q.v4nuc != null ? +Q.v4nuc : 0.6, dip: Q.v4dip != null ? +Q.v4dip : 0, hx: Q.v4hx != null ? +Q.v4hx : 1.0, burn: Q.v4burn != null ? +Q.v4burn : 1 };
+  var U_V4 = { value: new THREE.Vector4(V4L.nuc, V4L.dip, V4L.hx, V4L.burn) };
+  var U_FGT = { value: 0 }, U_FGP = { value: new THREE.Vector4(FG.on ? FG.sub : 0, FG.shear, FG.per, FG.on ? FG.w : 0) };   // x = what the plate gives up under the layer (0: the layer only adds), w = the layer's weight
+  var G2_FG = [
+    'uniform sampler2D fgMap; uniform vec4 uFg; uniform float uFgT, uFgOn;',
+    'vec2 fgRot(vec2 p, float a){ float c = cos(a), s = sin(a); return vec2(c * p.x - s * p.y, s * p.x + c * p.y) + 0.5; }',
+    'vec3 fgFlow(vec2 uv){ vec2 p = uv - 0.5; float dw = 1.0 / (length(p) * 2.0 + 0.12) - 0.893;',
+    '  float t1 = fract(uFgT / uFg.z), t2 = fract(t1 + 0.5), w1 = 1.0 - abs(2.0 * t1 - 1.0);',
+    '  vec4 s1 = texture2D(fgMap, fgRot(p, uFg.y * (t1 - 0.5) * dw)), s2 = texture2D(fgMap, fgRot(p, uFg.y * (t2 - 0.5) * dw));',
+    '  return mix(s2.rgb * s2.a, s1.rgb * s1.a, w1); }',
+    'float fgDev(vec3 l, float on, vec4 dev){ return on > 0.5 ? min(pow(dot(l, vec3(0.2126, 0.7152, 0.0722)) * dev.x + 0.02, dev.y), dev.z) : 1.0; }'].join('\n');
+  var G2_FG_FS = [G2_FG,
+    'uniform float uK, uL2; uniform vec2 uNear; uniform vec4 uL2Dev; varying vec2 vUv; varying float vDepth;',
+    'void main(){ vec3 l = fgFlow(vUv); l *= fgDev(l, uL2, uL2Dev) * uFg.w * uK * smoothstep(uNear.x, uNear.y, vDepth);',
+    '  if (l.r + l.g + l.b < 0.0004) discard; gl_FragColor = vec4(l, 1.0); }'].join('\n');
   var G2_FS = [
+    '#ifdef G2_FGSUB', G2_FG, '#endif',
     'uniform sampler2D map; uniform float uK; uniform vec2 uNear;',
+    'uniform float uL2, uL2Rad, uL2Bk; uniform vec4 uL2Dev, uL2Nuc, uL2Warm, uV4;',
     'varying vec2 vUv; varying float vDepth;',
     'void main(){ vec4 t = texture2D(map, vUv);',
-    '  vec3 c = t.rgb * t.a * uK * smoothstep(uNear.x, uNear.y, vDepth);',
+    '  vec3 c = t.rgb * t.a;',
+    '  if (uL2 > 0.5) {',
+    '    float lr = dot(t.rgb, vec3(0.2126, 0.7152, 0.0722));',
+    '    float k = min(pow(lr * t.a * uL2Dev.x + 0.02, uL2Dev.y), uL2Dev.z);',
+    '    vec2 pq = (vUv - 0.5) * 2.0; float r2 = dot(pq, pq) * uL2Rad + (1.0 - uL2Rad) * 9.0;',
+    '    float wg = exp(-r2 * uL2Warm.y), ng = exp(-r2 * uL2Nuc.y);',
+    '    vec3 dv = max(mix(vec3(lr), t.rgb, mix(uL2Dev.w, uL2Warm.w, wg)), 0.0) * (t.a * k);',   // the vibrance is for the arms; the bulge keeps its own gold
+    '    vec4 v4k = mix(vec4(1.0, 1.0, 0.0, 1.0), uV4, uL2Bk);',   // over a v4 plate (it carries its own nucleus): the V4L mix
+    '    float hx = clamp((lr * t.a - 0.7) / 0.23, 0.0, 1.0); hx *= hx * uL2Bk * wg;',   // v4: the HDR nucleus follows the plate's own baked profile (steep, never a flat disc)
+    '    dv *= 1.0 + v4k.x * uL2Nuc.x * ng - v4k.y * uL2Nuc.z * exp(-r2 * uL2Nuc.w) + v4k.z * uL2Nuc.x * hx;',
+    '    dv *= mix(vec3(1.0), vec3(1.10, 0.92, 0.66), uL2Warm.x * wg);',
+    '    c = mix(dv, dot(dv, vec3(0.2126, 0.7152, 0.0722)) * vec3(1.04, 0.99, 0.90), uL2Warm.z * min(1.0, ng * v4k.w + hx));',   // the nucleus burns out to warm white, never an orange coin
+    '  }',
+    '#ifdef G2_FGSUB',
+    '  if (uFg.x * uFgOn > 0.0) { vec3 l = fgFlow(vUv); c = max(c - l * fgDev(l, uL2, uL2Dev) * uFg.x, 0.0); }',   // what the lifted layer adds back
+    '#endif',
+    '  c *= uK * smoothstep(uNear.x, uNear.y, vDepth);',
     '  if (c.r + c.g + c.b < 0.0004) discard; gl_FragColor = vec4(c, 1.0); }'].join('\n');
   var G2_VS = 'varying vec2 vUv; varying float vDepth; void main(){ vUv = uv; vec4 mv = modelViewMatrix * vec4(position, 1.0); vDepth = -mv.z; gl_Position = projectionMatrix * mv; }';
   function g2Load() {
@@ -800,9 +858,10 @@
   function g2File(sys) {
     var d = G2.man && G2.man.discs;
     if (!d || Q.g2 === 'off') return null;
-    var e = g2Entry(sys);
+    var e = g2Entry(sys), v4 = g2V4(sys);
     /* v2 hero plates: discs[<key>].v2, a path or { file }; used once it has loaded, the v1
        plate stands until then and for good if it never does */
+    if (v4 && !G2.bad[v4.file]) { if (G2.ok[v4.file]) return v4.file; g2Tex(v4.file); if (e.file) return e.file; }   // the v4 plate once loaded, v1 until then (no v2 fetch: same cold-load set as before)
     if (e && e.v2) {
       var f2 = typeof e.v2 === 'string' ? e.v2 : e.v2.file;
       if (f2 && !G2.bad[f2]) { if (G2.ok[f2] || !e.file) return f2; g2Tex(f2); }
@@ -811,9 +870,12 @@
     if ((sys.kind === 'pvehost' || sys.kind === 'k8s') && d.pve_pool && d.pve_pool.length) return d.pve_pool[((sys.seed >>> 0) || 0) % d.pve_pool.length];
     return null;
   }
-  function g2Material(tex) {
+  function g2Material(tex, edgeOn, v4, fgTex) {
+    var u = { map: { value: tex }, uK: { value: 1 }, uNear: { value: new THREE.Vector2(40, 220) },
+              uL2: U_G2L, uL2Dev: U_G2DEV, uL2Nuc: U_G2NUC, uL2Warm: U_G2WARM, uL2Rad: { value: edgeOn ? 0 : 1 }, uL2Bk: { value: v4 ? 1 : 0 }, uV4: U_V4 };   // (an edge-on plate: no face-on nucleus terms)
+    if (fgTex) { u.fgMap = { value: fgTex }; u.uFg = U_FGP; u.uFgT = U_FGT; u.uFgOn = { value: 1 }; }
     return new THREE.ShaderMaterial({
-      uniforms: { map: { value: tex }, uK: { value: 1 }, uNear: { value: new THREE.Vector2(40, 220) } },
+      uniforms: u, defines: fgTex ? { G2_FGSUB: 1 } : {},
       vertexShader: G2_VS, fragmentShader: G2_FS, transparent: true, depthWrite: false, depthTest: true, side: THREE.DoubleSide,
       blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
       blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor
@@ -822,6 +884,22 @@
   /* the visible disc of an asset plate reaches 1.6 R (the bodies' orbits fill R), i.e.
      a quad 2 * 1.6 R / 0.94 wide; a baked plate keeps its own haze radius */
   var G2_REACH = 1.6;
+  /* the v4 entry of a system's plate (discs[<sys>].v4: { file, radius, fg: { file } }), only with ?plates=v4 */
+  function g2V4(sys) {
+    var e = g2Entry(sys), v = e && e.v4;
+    return (v && typeof v.file === 'string' && Q.plates === 'v4') ? v : null;     // OPT-IN: ?plates=v4 (no clear win over v2 on the wall in A/B)
+  }
+  /* the lifted knot layer over a v4 plate: a child of the plate (same spin, scale and fade: it shares the plate's uK) */
+  function g2FgMesh(plate, fgTex) {
+    var mat = new THREE.ShaderMaterial({
+      uniforms: { fgMap: { value: fgTex }, uFg: U_FGP, uFgT: U_FGT, uFgOn: { value: 1 }, uK: plate.material.uniforms.uK, uNear: plate.material.uniforms.uNear, uL2: U_G2L, uL2Dev: U_G2DEV },
+      vertexShader: G2_VS, fragmentShader: G2_FG_FS, transparent: true, depthWrite: false, depthTest: true, side: THREE.DoubleSide,
+      blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
+      blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor });
+    var m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat);
+    m.renderOrder = -3; m.frustumCulled = false; m.userData.universe = true; m.userData.bg = true; m.visible = !!FG.on;
+    plate.add(m); return m;
+  }
   function buildGalaxies(dinfo) {
     var old = G.gals || [], bySys = {};
     old.forEach(function (g) { bySys[g.D.sys.id] = g; });
@@ -831,10 +909,13 @@
       if (file && !G2.ok[file]) { g2Tex(file); file = null; }      // still loading: the bake stands in
       if (file) {
         var dE = g2Entry(D.sys), f1 = dE && dE.file ? dE.file : file;        // the v1 name keys the plate's metadata
-        var rad = (dE && dE.v2 && dE.v2.radius) || (G2.man.galaxies && Object.keys(G2.man.galaxies).map(function (k) { return G2.man.galaxies[k]; })
+        var v4 = g2V4(D.sys), isV4 = !!(v4 && v4.file === file), fgf = isV4 && v4.fg && v4.fg.file, fgT = null;
+        if (fgf && !G2.bad[fgf]) { if (G2.ok[fgf]) fgT = g2Tex(fgf); else g2Tex(fgf); }      // joins on its own load (the swap rebuild)
+        var rad = (isV4 && v4.radius) || (dE && dE.v2 && dE.v2.radius) || (G2.man.galaxies && Object.keys(G2.man.galaxies).map(function (k) { return G2.man.galaxies[k]; })
                    .filter(function (g) { return g.file === f1; })[0] || {}).radius || 0.94;
         tex = g2Tex(file); Rh = D.R * G2_REACH / rad;
-        m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), g2Material(tex));
+        m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), g2Material(tex, false, isV4, fgT));
+        if (fgT) g2FgMesh(m, fgT).position.z = FG.lift * Rh;         // lifted by a fraction of the galaxy's radius (world units: the plate's z scale is 1)
         /* the edge-on variant of the same galaxy (whichever system wears that plate) */
         var V = G2.man.variants || {};
         Object.keys(V).forEach(function (k) {
@@ -845,7 +926,7 @@
           var vf = v.file, va = v.aspect || 4, v2 = v.v2 && (typeof v.v2 === 'string' ? v.v2 : v.v2.file);
           if (v2 && !G2.bad[v2]) { if (G2.ok[v2]) { vf = v2; va = (v.v2 && v.v2.aspect) || 2; } else g2Tex(v2); }
           if (!G2.ok[vf]) { g2Tex(vf); return; }            // joins on its own load
-          var em = new THREE.Mesh(new THREE.PlaneGeometry(1, 1 / va), g2Material(g2Tex(vf)));
+          var em = new THREE.Mesh(new THREE.PlaneGeometry(1, 1 / va), g2Material(g2Tex(vf), true));
           em.renderOrder = -4; em.frustumCulled = false; em.userData.universe = true; em.userData.bg = true; em.visible = false;
           em.scale.set(2 * Rh, 2 * Rh, 1);
           NS.scene.add(em); edge = em;
@@ -876,6 +957,7 @@
   }
   function disposeGal(g) {
     NS.scene.remove(g.mesh); g.mesh.geometry.dispose(); g.mesh.material.dispose();
+    g.mesh.children.slice().forEach(function (c) { g.mesh.remove(c); c.geometry.dispose(); c.material.dispose(); });   // the v4 knot layer
     if (g.edge) { NS.scene.remove(g.edge); g.edge.geometry.dispose(); g.edge.material.dispose(); }
     if (!g.asset) window.NB_GALAXY.release(g.tex);       // asset textures stay cached
   }
@@ -884,6 +966,7 @@
   var _gv = new THREE.Vector3();
   function galSpin(t) {
     var cam = NS.cam.position, GL = G.gals || [];
+    U_FGT.value = t % 86400;
     for (var i = 0; i < GL.length; i++) {
       var g = GL[i]; if (!g.asset) continue;
       g.mesh.rotation.z = g.ph + G2_SPIN * t;
@@ -1604,6 +1687,23 @@
         if (G.wantAnim && !ANIM.ready) return false;
         return true;
       },
+      /* QA: plateAB(2|4) shows the v2 or v4 plates on the same frame (the v2 texture is the one g2File loaded as stand-in) */
+      v4look: function (o) { if (o) { Object.assign(V4L, o); U_V4.value.set(V4L.nuc, V4L.dip, V4L.hx, V4L.burn); } return V4L; },
+      plateAB: function (v) {
+        return (G.gals || []).map(function (g) {
+          var e = g2Entry(g.D.sys), u = g.mesh.material.uniforms, v4 = g2V4(g.D.sys);
+          if (!e || !e.v2 || !v4 || !u.uL2Bk) return null;
+          var f2 = typeof e.v2 === 'string' ? e.v2 : e.v2.file, two = v === 2 && G2.ok[f2];
+          if (!G2.tex[f2]) g2Tex(f2);                                         // first call: fetch the v2 for the next one
+          if (!g.v4tex) g.v4tex = u.map.value;
+          u.map.value = two ? g2Tex(f2) : g.v4tex; u.uL2Bk.value = two ? 0 : 1;
+          if (u.uFgOn) u.uFgOn.value = two ? 0 : 1;
+          g.mesh.children.forEach(function (c) { c.visible = !two && !!FG.on; });
+          return [g.D.sys.id, two ? 2 : 4];
+        });
+      },
+      fg: function (v) { if (v != null) { FG.on = v ? 1 : 0; U_FGP.value.w = FG.on ? FG.w : 0; U_FGP.value.x = FG.on ? FG.sub : 0; (G.gals || []).forEach(function (g) { g.mesh.children.forEach(function (c) { c.visible = !!FG.on; }); }); } return FG; },   // QA: the lifted knot layer on / off live
+      look2: function (v) { if (v != null) { G2L.on = v ? 1 : 0; } g2LookSync(); return G2L; },   // QA: the developed plates on / off / retuned live
       worldOf: function (id) { for (var i = 0; i < G.n; i++) if (U.insts[i].b.id === id) return [G.pos[i * 3], G.pos[i * 3 + 1], G.pos[i * 3 + 2]]; return null; },
       debug: function () {
         var by = {}, ex = 0, ps = 0, dn = 0, nw = 0;

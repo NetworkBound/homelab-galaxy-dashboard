@@ -85,6 +85,11 @@
   var HDR = !!window.NB_HDR;
   /* hue-preserving highlight blend (0 = plain per-channel ACES); ?hue=<k> for A/B */
   var HUE_K = (function () { var m = location.search.match(/[?&]hue=([\d.]+)/); return m ? parseFloat(m[1]) : 0.5; })();
+  /* hot-core roll-off: the hue hold above kept a host's hub star and a galaxy core in their own
+     colour all the way up, so the hottest part of each was one flat peach disc. Past HOT_WIN.x (peak channel, scene-linear
+     after uPre) the hold eases off, and by HOT_WIN.y the pixel burns out to white the way film does: a white-hot centre
+     inside a golden glow. Nothing below the window changes. ?hot=off restores the flat hold. */
+  var HOT_K = /[?&]hot=off/.test(location.search) ? 0 : 1.0, HOT_WIN = [1.5, 5];
   if (HDR) BLOOM = { strength: 0.62, radius: 0.5, threshold: 1.25 };
   /* the grade and bloom this file ships: lockGrade(true) restores them, so a preset applied by
      an older caller BEFORE the lock (showtime's cinemaSet(GRADES.wall) at boot) cannot stick */
@@ -178,6 +183,8 @@
       uGam:     { value: 1.0 },
       uBlack:   { value: 0.0 },
       uHue:     { value: HUE_K },
+      uHot:     { value: HOT_K },
+      uHotWin:  { value: new THREE.Vector2(HOT_WIN[0], HOT_WIN[1]) },
       uTexel:   { value: new THREE.Vector2(0, 0) },
       uFxaa:    { value: 0 },
       uPx:      { value: new THREE.Vector2(0, 0) },
@@ -211,7 +218,7 @@
       'uniform sampler2D tDiffuse;',
       'uniform vec2  uRes;',
       'uniform float uTime, uCA, uVig, uGrain, uSat, uCon, uLift, uSpeed, uBar, uGlitch, uKnee, uExpo;',
-      'uniform float uHdr, uPre, uGam, uBlack, uHue;',
+      'uniform float uHdr, uPre, uGam, uBlack, uHue, uHot; uniform vec2 uHotWin;',
       'uniform vec2  uTexel; uniform float uFxaa; uniform vec2 uPx;',
       'uniform float uKnee2, uWhite2, uDither;',
       'uniform sampler2D tGrain; uniform float uGrainTex; uniform vec2 uGrainOff;',
@@ -350,7 +357,7 @@
       '    vec3 xs = clamp(col, 0.0, 64.0) * uPre, pcA = acesFilm(xs);',
       '    float mxs = max(xs.r, max(xs.g, xs.b));',
       '    vec3 hpA = clamp(xs * (acesFilm(vec3(mxs)).g / max(mxs, 1e-4)), 0.0, 1.0);',
-      '    float kh = uHue * smoothstep(0.45, 0.92, dot(pcA, vec3(0.2126, 0.7152, 0.0722)));',
+      '    float kh = uHue * smoothstep(0.45, 0.92, dot(pcA, vec3(0.2126, 0.7152, 0.0722))) * (1.0 - uHot * smoothstep(uHotWin.x, uHotWin.y, mxs));',
       '    col = mix(pcA, hpA, kh) * uExpo;',
       '    col = pow(col, vec3(1.0 / uGam));',
       '    col = max(col - uBlack, vec3(0.0)) / (1.0 - uBlack);',
@@ -669,7 +676,7 @@
   /* live numbers for whatever is on screen, as one line of plain facts */
   function factsFor(st, NS) {
     var k = st.key || '', U = NS.U, d = window.NB_ALL || {}, u = d.unifi || {}, f = [];
-    function issue(list) {
+    function issue(list, P) {
       /* only a real outage is red (2026-10-09): the registry tells a powered-off guest
          ("stopped") and a device not seen for days ("gone") apart from an offline one
          (bodies[].down_why). Without the field every down body counts as offline. */
@@ -685,9 +692,14 @@
         if (m.loss && m.loss < 100) lossy++;
         if (b['new']) fresh++;
       });
-      if (down) f.push('<b class="bad">' + down + ' down</b>');
+      /* the overview speaks for the estate: its red count is THE outage list (NB_PROBLEMS: the Problems panel, the
+         TV's "Outages"), not this map's offline bodies - "2 down" here beside "Outages 3" there. A
+         list that has not answered claims nothing. */
+      var est = !!P && P.src === 'tour' && (P.state === 'ok' || P.state === 'stale');
+      if (est) down = P.crit;
+      if (down) f.push('<b class="bad">' + down + (est ? (down === 1 ? ' outage' : ' outages') : ' down') + '</b>');
       if (lossy) f.push('<b class="warn">packet loss on ' + plural(lossy, 'host') + '</b>');
-      if (!down && !lossy) f.push(stopped || gone ? 'no outages' : 'all up');
+      if (!down && !lossy && (est || !P)) f.push(stopped || gone ? 'no outages' : 'all up');
       if (fresh) f.push('<b class="ok">' + fresh + ' new</b>');
       if (stopped) f.push('<i class="mute">' + stopped + ' stopped</i>');
       if (gone) f.push('<i class="mute">' + gone + ' not seen</i>');
@@ -713,7 +725,7 @@
       f.push('<b>' + n + '</b> devices');
       if (ns) f.push('<b>' + ns + '</b> groups');
       if (u.rx != null) f.push('internet <b>' + u.rx + '</b> / <b>' + u.tx + '</b> Mb/s');
-      if (U && U.active) issue(U.bodies);
+      if (U && U.active) issue(U.bodies, window.NB_PROBLEMS ? window.NB_PROBLEMS() : null);
       return f;
     }
     if (k === 'wan') {
@@ -823,11 +835,13 @@
       if (C.t < C.swapUntil) return;
       C.swapUntil = 0; C.name.textContent = C.pendName; C.lastStats = ''; C.statsAt = -1;
       C.el.classList.remove('swap');
+      C.cu = 1;                             // the new stop's numbers count up once (motion.js)
     }
     /* facts refresh at 4 Hz at most (the data behind them moves every 5-12 s) */
     if (!C.lastStats || C.t - (C.statsAt || 0) >= 0.25) C.statsAt = C.t; else { if (!C.onSet) { C.el.classList.add('on'); C.onSet = true; } return; }
     var html = st.aspect ? fitFacts(aspectFacts(st, NS), '') : fitFacts(factsFor(st, NS), '<i>·</i>');
     if (html !== C.lastStats || C.facts.innerHTML === '') { C.lastStats = html; C.facts.innerHTML = html; }
+    if (C.cu) { C.cu = 0; var UI = window.NB_MOTION && window.NB_MOTION.ui; if (UI) UI.count(C.facts, 'b', 520, 40); }
     if (!C.onSet) { C.el.classList.add('on'); C.onSet = true; }
   }
 

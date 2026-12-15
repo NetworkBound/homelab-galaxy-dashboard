@@ -81,7 +81,7 @@
     '#vzvit .c b{font-weight:500;color:var(--t1)} #vzvit .c b.warn{color:var(--warn)} #vzvit .c b.bad{color:var(--crit)}',
     '#vzvit .pill{padding:0 8px;border-radius:9px;border:1px solid var(--pline)}',
     '#vzvit .pip{display:inline-block;width:5px;height:10px;border-radius:1px;background:rgba(255,255,255,.14);margin-left:1px}',
-    '#vzvit .pip.on{background:var(--t2)} #vzvit .pip.on.warn{background:var(--warn)}',
+    '#vzvit .pip.on{background:var(--t2)} #vzvit .pip.on.warn{background:var(--warn)} #vzvit .pip.on.bad{background:var(--crit)}',
     'body.hero #h-wan,body.hero #h-cam,body.hero #h-cf{display:none!important}',
     /* visitors */
     '#vzaud .big{display:flex;align-items:baseline;gap:8px} #vzaud .big b{font-size:28px;line-height:32px;font-weight:500}',
@@ -183,17 +183,21 @@
     if (V.kpi._h !== h) { V.kpi._h = h; V.kpi.innerHTML = h; }
   }
   function vitals(d) {
-    if (!V.vit || !d) return;
+    if (!V.vit) return;
+    d = d || {};                                         // nothing has answered yet: the pill still says so (grey dash, never a green 0)
     var u = d.unifi || {}, h = '';
-    var P = window.NB_PROBLEMS ? window.NB_PROBLEMS() : { crit: 0, warn: 0, rows: [] }, n = P.crit + P.warn;
-    h += '<span class="c pill"><i class="dot ' + (P.crit ? 'bad' : n ? 'warn' : 'ok') + '"></i>' + (n ? '<b class="' + (P.crit ? 'bad' : 'warn') + '">' + n + '</b>' : '<b>0</b>') + '</span>';
+    var P = window.NB_PROBLEMS ? window.NB_PROBLEMS() : { crit: 0, warn: 0, rows: [], note: 'Waiting for data' }, n = P.crit + P.warn;
+    /* the red number is the outage count, the TV's "Outages" (it was outages + warnings, "20" beside the TV's 5); with
+       no outage it is the warning count in amber */
+    var pn = P.crit || P.warn;
+    h += '<span class="c pill"><i class="dot ' + (P.crit ? 'bad' : n ? 'warn' : P.note ? '' : 'ok') + '"></i>' + (n ? '<b class="' + (P.crit ? 'bad' : 'warn') + '">' + pn + '</b>' : P.note ? '<b>–</b>' : '<b>0</b>') + '</span>';
     var wok = u.wan_up === 'ok';
     if (u.wan_up) h += '<span class="c"><i class="dot ' + (wok ? 'ok' : 'bad') + '"></i>↓<b>' + (u.rx != null ? esc(u.rx) : '–') + '</b> ↑<b>' + (u.tx != null ? esc(u.tx) : '–') + '</b> Mb/s</span>';
     if (u.latency != null) h += '<span class="c"><b>' + esc(u.latency) + '</b> ms</span>';
     var th = (d.edge || {}).threats || {};
     if (th.up) {
-      var lvl = Math.max(0, Math.min(3, +th.level || 0)), pips = '';
-      for (var i = 0; i < 4; i++) pips += '<i class="pip' + (i <= lvl ? ' on' + (lvl >= 1 ? ' warn' : '') : '') + '"></i>';
+      var lvl = Math.max(0, Math.min(3, +th.level || 0)), pips = '', tc = window.NB_THREAT ? window.NB_THREAT(lvl).cls : lvl >= 1 ? 'warn' : '';
+      for (var i = 0; i < 4; i++) pips += '<i class="pip' + (i <= lvl ? ' on' + (tc ? ' ' + tc : '') : '') + '"></i>';
       h += '<span class="c">Threat' + pips + '</span>';
     }
     if (V.vit._h !== h) { V.vit._h = h; V.vit.innerHTML = h; }
@@ -321,11 +325,11 @@
   function problems() {
     if (!V.prob || !window.NB_PROBLEMS) return;
     var P = window.NB_PROBLEMS(), real = P.rows.filter(function (r) { return r.sev !== 'info'; }), h = '', det = '';
-    V.prob.querySelector('.pt span').textContent = real.length ? real.length + (real.length === 1 ? ' host' : ' hosts') : 'Estate';
-    if (!real.length) h = '<div class="ok"><i class="dot ok"></i>All systems normal</div>';
+    V.prob.querySelector('.pt span').textContent = real.length ? P.note || real.length + (real.length === 1 ? ' host' : ' hosts') : 'Estate';
+    if (!real.length) h = P.note ? '<div class="ok"><i class="dot"></i>' + P.note + '</div>' : '<div class="ok"><i class="dot ok"></i>All systems normal</div>';
     else {
       h += '<div class="strip">' + real.map(function (r) { return '<i class="' + (r.sev === 'crit' ? 'bad' : '') + '"></i>'; }).join('') + '</div>';
-      h += '<div class="cnt">' + (P.crit ? '<span><b class="bad">' + P.crit + '</b>critical</span>' : '') + (P.warn ? '<span><b class="warn">' + P.warn + '</b>warning</span>' : '') +
+      h += '<div class="cnt">' + (P.crit ? '<span><b class="bad">' + P.crit + '</b>' + (P.crit === 1 ? 'outage' : 'outages') + '</span>' : '') + (P.warn ? '<span><b class="warn">' + P.warn + '</b>' + (P.warn === 1 ? 'warning' : 'warnings') + '</span>' : '') +
            (P.info ? '<span><b>' + P.info + '</b>info</span>' : '') + '</div>';
       var w = real[0];
       h += '<div class="w"><i class="dot ' + (w.sev === 'crit' ? 'bad' : 'warn') + '"></i><span><em>' + esc(w.host) + '</em> ' + esc(w.text) + '</span>' +
@@ -395,5 +399,7 @@
       was = d;
     }, 250);
   })();
+  // a new /api/tour answer (netscene.js, fetched on the TV's beat): the pill and the Problems panel recount at once
+  window.addEventListener('nb-tour', function () { if (nbDark()) return; try { vitals(window.NB_ALL); problems(); stack(); } catch (e) { } });
   window.HERO_VIZ = { v: 13, state: V, refresh: tick };
 })();

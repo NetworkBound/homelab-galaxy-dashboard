@@ -508,7 +508,11 @@
         var M2 = e.lanes[1], x2 = u * u * M2.c0.x + 2 * u * t * M2.c1.x + t * t * M2.c2.x, z2 = u * u * M2.c0.z + 2 * u * t * M2.c1.z + t * t * M2.c2.z;
         x = (x + x2) / 2; z = (z + z2) / 2;
       }
-      l.position.set(x, y + 10, z);
+      /* the spot is a HOME the label glides to (tick). Re-laying the arcs on a data refresh, or a
+         lane fading out under it, used to move a painted label 40-100 px in one frame */
+      var hp = l.userData.hp, first = !hp;
+      if (first) hp = l.userData.hp = new THREE.Vector3();
+      hp.set(x, y + 10, z);
       /* alternative spots along the same arc for the collision pass (a short arc
          puts its apex on a galaxy caption): nearer each end, alternating */
       var alts = l.userData.alts || (l.userData.alts = [0, 1, 2, 3, 4, 5].map(function () { return new THREE.Vector3(); }));
@@ -518,6 +522,11 @@
                      uu * uu * L.c0.y + 2 * uu * tt * L.c1.y + tt * tt * L.c2.y + 10,
                      uu * uu * L.c0.z + 2 * uu * tt * L.c1.z + tt * tt * L.c2.z);
       });
+      /* a painted label the collision pass moved to one of these spots stays on it when the arcs are re-laid
+         (it used to return to the apex and jump back on the next pass); an unseen one starts over at the apex */
+      var ak = l.userData.altI, shown = l.userData.pa > 0.03;
+      if (!shown) l.userData.altI = -1; else if (ak >= 0 && ak < alts.length) hp.copy(alts[ak]);
+      if (first || !shown) l.position.copy(hp);
     });
   }
 
@@ -608,6 +617,11 @@
       else if (oK > 0.5) want = l.userData.rk < LBL_TXT ? 1 : 0;
       else if (subj.sys && e.pair && (subj.sys[e.pair.a] || subj.sys[e.pair.b])) want = firstOfSubject(e, subj) ? 1 : 0;
       var tgt = want * Math.min(1, lf * 1.4);
+      var hq = l.userData.hp, lp = l.position;
+      if (hq && (lp.x !== hq.x || lp.y !== hq.y || lp.z !== hq.z)) {
+        var gk = 1 - Math.exp(-dt / 0.16), gx = hq.x - lp.x, gy = hq.y - lp.y, gz = hq.z - lp.z;
+        if (gx * gx + gy * gy + gz * gz < 0.0025) lp.copy(hq); else lp.set(lp.x + gx * gk, lp.y + gy * gk, lp.z + gz * gk);
+      }
       var o0 = l.userData.op || 0, o1 = o0 + (tgt - o0) * af; if (Math.abs(o1 - tgt) < 0.01) o1 = tgt;
       l.userData.op = o1;
     }

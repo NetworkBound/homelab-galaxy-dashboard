@@ -388,19 +388,18 @@
     /* the same problem vocabulary as the panel (contracts 9.3): hosts with a
        problem, red only when one is a real outage, calm when there are none */
     var P = problems(), nreal = P.crit + P.warn, h = '';
-    h += nreal ? '<div><i class="dot ' + (P.crit ? 'bad' : 'warn') + '"></i><b class="' + (P.crit ? 'bad' : 'warn') + '">' + nreal + '</b> ' + (nreal === 1 ? 'problem' : 'problems') + (P.crit ? ' <i>' + P.crit + ' critical</i>' : '') + '</div>'
-               : '<div><i class="dot ok"></i>All systems normal</div>';
+    h += nreal ? '<div><i class="dot ' + (P.crit ? 'bad' : 'warn') + '"></i><b class="' + (P.crit ? 'bad' : 'warn') + '">' + nreal + '</b> ' + (nreal === 1 ? 'problem' : 'problems') + (P.crit ? ' <i>' + P.crit + (P.crit === 1 ? ' outage' : ' outages') + '</i>' : '') + '</div>'
+               : P.note ? '<div><i class="dot"></i>' + P.note + '</div>' : '<div><i class="dot ok"></i>All systems normal</div>';
     h += cell('WAN', (u.rx != null ? u.rx : '–') + ' / ' + (u.tx != null ? u.tx : '–'), '', 'Mb/s');
     if (med != null) h += cell('Latency', n3(med), med > 60 ? 'bad' : med > 15 ? 'warn' : '', 'ms' + (lossy ? ' · loss on ' + lossy + ' hosts' : ''));
     h += cell('Devices', nodes.length, '', (down ? down + ' down' : 'all up') + (stp ? ' · ' + stp + ' stopped' : '') + (disc ? ' · ' + disc + ' new' : ''));
     var e = d.edge || {}, th = e.threats || {}, cs = e.crowdsec || {};
     if (th.up) {
       var tc = th.counts || {}, lvl = Math.max(0, Math.min(3, +th.level || 0));
-      var lname = ['low', 'elevated', 'high', 'critical'][lvl];
-      /* a threat level is not an outage: amber at most (contracts 9.3), one short fact */
+      var TH = threat(lvl);
       var secA = window.NETSCENE && NETSCENE.aspectOf ? NETSCENE.aspectOf('asp:security') : null, bnd = null;
       ((secA && secA.facts) || []).forEach(function (f) { if (f && /^banned/i.test(String(f.k))) bnd = f.v; });
-      h += '<div>Threat level <b class="' + (lvl >= 1 ? 'warn' : '') + '">' + lname + '</b> <i>' + esc(bnd != null ? bnd : (tc.banned || 0)) + ' banned</i></div>';
+      h += '<div>Threat level <b class="' + TH.cls + '">' + TH.word + '</b> <i>' + esc(bnd != null ? bnd : (tc.banned || 0)) + ' banned</i></div>';
     } else if (cs.up) h += cell('CrowdSec', (cs.alerts_24h || 0), (cs.alerts_1h || 0) > 0 ? 'warn' : '', 'attacks / 24 h · ' + (cs.banned || 0) + ' banned');
     var age = d.ts_age;
     if (age != null && age > STALE_S) h += cell('Data', ago(age), age > STALE_BAD_S ? 'bad' : 'warn', d.ts_err || 'old');
@@ -633,18 +632,46 @@
     v = String(v || '').toLowerCase();
     return v.indexOf('crit') === 0 || v === 'bad' || v === 'high' || v === 'disaster' ? 'crit' : v.indexOf('warn') === 0 || v === 'average' ? 'warn' : 'info';
   }
+  /* "No answer" is not "healthy" (a page loaded while the backend was down read "All systems normal").
+     The list is trusted only after a good answer: ok = current; wait = nothing has answered since the page loaded;
+     none = the backend answers but its problem feed never has; stale = it answered once and has gone quiet (age, s). */
+  /* the list is /api/tour's (the TV counts the same answer, fetched on the same beat); its age is the
+     time since the last good answer, stale past TOUR_STALE_S on both pages (nexus.js probFeed). Before the first answer
+     the panel waits; the Zabbix rules below run only for a backend without /api/tour (404). */
+  var FEED_OLD_S = 120, TOUR_STALE_S = 25;
+  function feedState(TD, tp) {
+    var now = Date.now(), age;
+    if (tp) {
+      var f = (TD.feeds && TD.feeds.problems) || {};
+      age = NETSCENE.tourLastAt ? (now - NETSCENE.tourLastAt) / 1000 : 0;
+      if (f.state === 'none') return { state: 'none' };
+      if (f.state === 'stale') return { state: 'stale', age: f.age_s != null ? +f.age_s + age : null };
+      return age > TOUR_STALE_S ? { state: 'stale', age: age } : { state: 'ok' };
+    }
+    if (!(window.NETSCENE && NETSCENE.tourGone)) return { state: 'wait' };
+    var d = window.NB_ALL, z = d && d.zabbix;
+    if (!d || !window.NB_ALL_AT) return { state: 'wait' };
+    if (!z || !z.alert_hosts) return { state: 'none' };
+    age = (now - window.NB_ALL_AT) / 1000;
+    return age > FEED_OLD_S ? { state: 'stale', age: age } : z.error ? { state: 'stale', age: null } : { state: 'ok' };
+  }
+  function feedNote(st) {
+    return st.state === 'wait' ? 'Waiting for data' : st.state === 'none' ? 'Problem feed unavailable'
+      : st.age != null ? 'Last checked ' + ago(st.age) + ' ago' : 'Problem feed not answering';
+  }
   function problems() {
     var rows = [];
-    var TD = window.NETSCENE && NETSCENE.tourData, tp = TD && Array.isArray(TD.problems) ? TD.problems : null;
+    var NS = window.NETSCENE, TD = NS && (NS.tourData || NS.tourLast), tp = TD && Array.isArray(TD.problems) ? TD.problems : null;
     if (tp) {
       tp.forEach(function (p) {
         if (!p || !p.host) return;
         var lab = !!p.lab, s = sevCls(p.sev);
         if (lab) s = 'info';
         var hn = String(p.host);
-        rows.push({ host: hn.charAt(0).toUpperCase() + hn.slice(1), text: String(p.text || ''), sev: s, lab: lab, n: +p.n || 1 });
+        hn = (NS.cleanName && NS.cleanName(hn)) || hn;          // the scene label's words ("Security mon"), as the TV has them
+        rows.push({ host: hn.charAt(0).toUpperCase() + hn.slice(1), text: String(p.text || ''), sev: s, lab: lab, n: +p.n || 1, lead: !!p.lead });
       });
-    } else {
+    } else if (NS && NS.tourGone) {
       var A = window.ALERTS || {}, BI = bodyIndex(), LAB = labNames();
       Object.keys(A).forEach(function (h) {
         var v = A[h] || {}, b = BI[normKey(h)] || null, names = (v.names || []).map(String);
@@ -668,12 +695,22 @@
       if (!o || RK[r.sev] < RK[o.sev]) { if (o) r.n += o.n; by[k] = r; } else o.n += r.n;
     });
     var out = Object.keys(by).map(function (k) { return by[k]; });
-    out.sort(function (a, b) { return (RK[a.sev] - RK[b.sev]) || (a.lab - b.lab) || (b.n - a.n) || (a.host < b.host ? -1 : 1); });
+    out.sort(function (a, b) { return (RK[a.sev] - RK[b.sev]) || (!!b.lead - !!a.lead) || (a.lab - b.lab) || (b.n - a.n) || (a.host < b.host ? -1 : 1); });   // lead: the UPS on battery goes first
     var c = { crit: 0, warn: 0, info: 0 };
     out.forEach(function (r) { c[r.sev]++; });
-    return { rows: out, crit: c.crit, warn: c.warn, info: c.info, src: tp ? 'tour' : 'zabbix' };
+    var fs = feedState(TD, tp);
+    return { rows: out, crit: c.crit, warn: c.warn, info: c.info, src: tp ? 'tour' : 'zabbix', state: fs.state, note: fs.state === 'ok' ? '' : feedNote(fs) };
   }
   window.NB_PROBLEMS = problems;
+  /* the threat level in the server's words and colour (tour.THREAT, tour.asp_security), as the TV's Estate row has
+     them ("Severe" here, "Critical" there): a raised level is amber, red only with a new critical
+     finding today */
+  function threat(lvl) {
+    var a = window.NETSCENE && NETSCENE.aspectOf ? NETSCENE.aspectOf('asp:security') : null, s = '';
+    ((a && a.facts) || []).forEach(function (f) { if (f && f.k === 'Threat') s = f.s; });
+    return { word: ['Normal', 'Elevated', 'High', 'Severe'][lvl], cls: s === 'crit' ? 'bad' : lvl >= 1 ? 'warn' : '' };
+  }
+  window.NB_THREAT = threat;
 
   /* a content change fades out, swaps, fades back in (contracts 9.4: nothing pops) */
   function fadeSwap(node, html, sk) {
@@ -696,7 +733,7 @@
     var P = problems(), real = P.rows.filter(function (r) { return r.sev !== 'info'; });
     var h = '<div class="pt">Problems<span>' + (real.length ? real.length + (real.length === 1 ? ' host' : ' hosts') : (P.src === 'tour' ? 'Estate' : 'Zabbix')) + '</span></div>';
     if (!real.length) {
-      h += '<div class="quiet"><i class="dot ok"></i>All systems normal</div>';
+      h += P.note ? '<div class="quiet"><i class="dot"></i>' + P.note + '</div>' : '<div class="quiet"><i class="dot ok"></i>All systems normal</div>';
       if (P.info) h += '<div class="more">' + P.info + (P.info === 1 ? ' informational item' : ' informational items') + '</div>';
     } else {
       real.slice(0, 3).forEach(function (r) {
@@ -706,8 +743,9 @@
       });
       var more = real.length - Math.min(3, real.length);
       if (more > 0) h += '<div class="more">+' + more + ' more</div>';
+      if (P.note) h += '<div class="more">' + P.note + '</div>';
     }
-    fadeSwap(ALR.el, h, real.slice(0, 3).map(function (r) { return r.host + r.text + r.sev; }).join('|') + '#' + (real.length ? 1 : 0));
+    fadeSwap(ALR.el, h, real.slice(0, 3).map(function (r) { return r.host + r.text + r.sev; }).join('|') + '#' + (real.length ? 1 : 0) + P.state);
   }
 
   function labNames() {
@@ -907,7 +945,9 @@
   setInterval(lit(function () { if (AUD.newAt) { try { audRender(true); } catch (e) {} } }), 5000);
   /* operations pages turn every 10 s; the legend follows the tour; GPU telemetry
      for the compute page (2 small requests a minute) */
-  setInterval(lit(function () { try { opsRender(); stack(); } catch (e) {} }), 1000);
+  setInterval(lit(function () { try { opsRender(); stack(); alertsRender(); } catch (e) {} }), 1000);   // alertsRender: the stale age ticks with the TV's
+  // a new /api/tour answer (netscene.js, on the TV's beat): recount now, not at the next /api/all
+  window.addEventListener('nb-tour', function () { if (nbDark()) return; try { if (window.NB_ALL) vitals(window.NB_ALL); else alertsRender(); } catch (e) {} });
   setInterval(lit(function () { try { keyTick(); } catch (e) {} }), 250);
   onWake(function () { mirror(); opsRender(); stack(); fetchGpu();
     if (window.NB_ALL && window.renderNewPanels) { try { window.renderNewPanels(window.NB_ALL); } catch (e) {} } });
@@ -919,7 +959,7 @@
       if (!document.body.classList.contains('st-alert')) return;
       var w = document.querySelector('#st-alert .why'); if (!w) return;
       var P = problems(), R = P.rows.filter(function (r) { return r.sev !== 'info'; });
-      var t = R.length ? R[0].host + ' · ' + R[0].text + (R.length > 1 ? '  +' + (R.length - 1) + ' more' : '') : 'All systems normal';
+      var t = R.length ? R[0].host + ' · ' + R[0].text + (R.length > 1 ? '  +' + (R.length - 1) + ' more' : '') : P.note || 'All systems normal';
       if (w.textContent !== t) w.textContent = t;
       var dot = document.querySelector('#st-alert b'); if (dot) dot.style.background = R.length && R[0].sev === 'crit' ? '' : 'var(--warn)';
     } catch (e) {}

@@ -754,7 +754,7 @@ function aiServerPlanets(servers){
   });
   return out;
 }
-async function pollAll(){try{const d=await (await fetch('/api/all')).json();window.NB_ALL=d;setTimeout(()=>{try{window.dispatchEvent(new CustomEvent('nb:all',{detail:d}));}catch(e){}},0);if(d.topology&&window.netSceneUpdate){try{window.netSceneUpdate(d.topology);}catch(e){}}if(d.topology){try{renderFlows(d.topology);}catch(e){}}if(window.renderNewPanels){try{window.renderNewPanels(d);}catch(e){}}const allGuests=(d.guests||[]).concat(aiServerPlanets(d.ai_servers));window.GMAP={};allGuests.forEach(g=>GMAP[g.id]=g);{const gc=guestCounts(d);document.getElementById('s-run').textContent=gc.run;document.getElementById('s-tot').textContent=gc.tot;}document.getElementById('s-cli').textContent=(d.unifi&&d.unifi.clients)??'–';
+async function pollAll(){try{const r=await fetch('/api/all');if(!r.ok)throw new Error('all '+r.status);const d=await r.json();window.NB_ALL=d;window.NB_ALL_AT=Date.now();setTimeout(()=>{try{window.dispatchEvent(new CustomEvent('nb:all',{detail:d}));}catch(e){}},0);if(d.topology&&window.netSceneUpdate){try{window.netSceneUpdate(d.topology);}catch(e){}}if(d.topology){try{renderFlows(d.topology);}catch(e){}}if(window.renderNewPanels){try{window.renderNewPanels(d);}catch(e){}}const allGuests=(d.guests||[]).concat(aiServerPlanets(d.ai_servers));window.GMAP={};allGuests.forEach(g=>GMAP[g.id]=g);{const gc=guestCounts(d);document.getElementById('s-run').textContent=gc.run;document.getElementById('s-tot').textContent=gc.tot;}document.getElementById('s-cli').textContent=(d.unifi&&d.unifi.clients)??'–';
   if(PLANETS.filter(p=>p.userData.g).length!==allGuests.length){buildGuests(allGuests);}
   const camList0=cfg().features.cameras?(d.cameras||[]):[];
   if(camScreens.length!==camList0.length)buildCameras(camList0);
@@ -1122,22 +1122,22 @@ window.loadConfig().then(function(C){
   applyConfig(C);
   bootScene();
   window.loadScripts([
-    '/static/motion.js?v=3',
+    '/static/motion.js?v=4',
     '/static/universe_layout.js?v=4',
     '/static/bodies3d.js?v=8',
-    '/static/netscene.js?v=6',
-    '/static/netscene_flows.js?v=4',
+    '/static/netscene.js?v=7',
+    '/static/netscene_flows.js?v=5',
     '/static/netscene_exo.js?v=5',
     '/static/galaxy_bake.js?v=4',
-    '/static/netscene_universe.js?v=5',
-    '/static/netscene_traffic.js?v=4',
+    '/static/netscene_universe.js?v=6',
+    '/static/netscene_traffic.js?v=5',
     '/static/moments_fx.js?v=1',
     '/static/galaxy.js?v=5',
     '/static/lightsync.js?v=18',
-    '/static/cinema.js?v=6',
+    '/static/cinema.js?v=7',
     '/static/doom.js?v=3',
-    '/static/hero.js?v=6',
-    '/static/hero_viz.js?v=2',
+    '/static/hero.js?v=7',
+    '/static/hero_viz.js?v=3',
     '/static/showtime.js?v=10'
   ]);
 });

@@ -273,15 +273,15 @@
     renderer.setRenderTarget(prev);
     renderer.autoClear = auto;
     rt.texture.nbGalaxySig = sig;          // r128 textures carry no userData
-    C.cache[sig] = { rt: rt, refs: 1, sig: sig };
+    C.cache[sig] = { rt: rt, refs: 1, sig: sig, spec: spec };
     return rt.texture;
   }
   /* many small galaxies in ONE texture (the deep field: one draw for all of
      them): specs[i] goes to cell i of a cols x cols grid, `size` px square */
-  function bakeAtlas(renderer, specs, cols, size) {
+  function bakeAtlas(renderer, specs, cols, size, into) {
     ensure();
     size = size || 2048; cols = cols || 4;
-    var rt = new THREE.WebGLRenderTarget(size, size, {
+    var rt = into || new THREE.WebGLRenderTarget(size, size, {
       minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat,
       type: THREE.UnsignedByteType, depthBuffer: false, stencilBuffer: false
     });
@@ -301,10 +301,11 @@
     }
     rt.scissorTest = false;
     renderer.setRenderTarget(prev); renderer.autoClear = auto;
+    if (!rt.nbRedo) { rt.nbRedo = function (r) { bakeAtlas(r, specs, cols, size, rt); }; track(rt); }
     return rt.texture;
   }
   var NC = { mat: null, scene: null };
-  function bakeNebulaAtlas(renderer, specs, cols, size) {
+  function bakeNebulaAtlas(renderer, specs, cols, size, into) {
     ensure();
     if (!NC.mat) {
       NC.mat = new THREE.ShaderMaterial({ uniforms: { uSeed: { value: 0 }, uColA: { value: new THREE.Vector3(1, 0.3, 0.4) }, uColB: { value: new THREE.Vector3(0.2, 0.8, 0.85) },
@@ -314,7 +315,7 @@
       NC.scene = new THREE.Scene(); NC.scene.add(qd);
     }
     size = size || 2048; cols = cols || 2;
-    var rt = new THREE.WebGLRenderTarget(size, size, {
+    var rt = into || new THREE.WebGLRenderTarget(size, size, {
       minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat,
       type: THREE.UnsignedByteType, depthBuffer: false, stencilBuffer: false
     });
@@ -334,7 +335,25 @@
     }
     rt.scissorTest = false;
     renderer.setRenderTarget(prev); renderer.autoClear = auto; renderer.setClearColor(cc, ca);
+    if (!rt.nbRedo) { rt.nbRedo = function (r) { bakeNebulaAtlas(r, specs, cols, size, rt); }; track(rt); }
     return rt.texture;
+  }
+  /* a released WebGL context takes every baked texture's pixels with it (three
+     re-creates a render target empty after a restore). restore() bakes each live target again,
+     into the same object, so every material that holds its texture shows the galaxy again. */
+  var ATL = [];
+  function track(rt) { ATL.push(rt); rt.addEventListener('dispose', function () { var k = ATL.indexOf(rt); if (k >= 0) ATL.splice(k, 1); }); }
+  function restore(renderer) {
+    var n = 0;
+    Object.keys(C.cache).forEach(function (sig) {
+      var e = C.cache[sig]; if (!e || !e.spec) return;
+      setUniforms(e.spec);
+      var prev = renderer.getRenderTarget(), auto = renderer.autoClear;
+      renderer.setRenderTarget(e.rt); renderer.autoClear = true; renderer.render(C.scene, C.cam);
+      renderer.setRenderTarget(prev); renderer.autoClear = auto; n++;
+    });
+    ATL.slice().forEach(function (rt) { try { rt.nbRedo(renderer); n++; } catch (x) { } });
+    return n;
   }
   function release(tex) {
     var sig = tex && tex.nbGalaxySig, e = sig && C.cache[sig];
@@ -349,5 +368,5 @@
       blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor
     });
   }
-  window.NB_GALAXY = { DEC_GLSL: ENC_GLSL, bake: bake, bakeAtlas: bakeAtlas, bakeNebulaAtlas: bakeNebulaAtlas, release: release, discMaterial: discMaterial, stats: function () { return Object.keys(C.cache).length; } };
+  window.NB_GALAXY = { DEC_GLSL: ENC_GLSL, restore: restore, bake: bake, bakeAtlas: bakeAtlas, bakeNebulaAtlas: bakeNebulaAtlas, release: release, discMaterial: discMaterial, stats: function () { return Object.keys(C.cache).length; } };
 })();

@@ -329,7 +329,16 @@
     if (out !== lastAlist) { lastAlist = out; el.alist.querySelector('.body').innerHTML = out; }
   }
 
+  /* while the room is dark (NB_DARK dark|deep, body.nb-dark / nb-deep) the polls and the
+     LIVE pill's beat stop, so a black screen gets no update; the first poll after dark runs at once */
+  function nbDark() {
+    var D = window.NB_DARK, b = document.body;
+    if (D && D.state) return D.state === 'dark' || D.state === 'deep';
+    return !!b && (b.classList.contains('nb-dark') || b.classList.contains('nb-deep'));
+  }
+  var wasDark = false;
   function poll() {
+    if (nbDark()) { wasDark = true; return; }
     fetch('/api/showtime', { cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
       if (!d) return;
       try { if (d.mode) applyMode(d.mode); } catch (e) { }
@@ -341,6 +350,7 @@
     }).catch(function () { });
   }
   function pollGpuTotals() {
+    if (nbDark()) return;
     fetch('/api/gpu').then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
       /* VRAM totals keyed by GPU index — the same index /api/showtime's
          ollama[].gpus carries. No host name is assumed. */
@@ -386,6 +396,7 @@
       ms.onmessage = function (ev) { try { applyMode(JSON.parse(ev.data)); } catch (e) { } };
     } catch (e) { }
     var beat = function () {
+      if (nbDark()) return;                  // the LIVE pill rests while the room is dark
       /* restart the CSS beat without forcing a synchronous layout (the old
          offsetWidth read flushed style+layout of the whole page per beat):
          drop the class, let one frame style it, add it back */
@@ -407,6 +418,7 @@
     applyMode('wall');
     poll(); pollGpuTotals();
     setInterval(poll, POLL_MS); setInterval(pollGpuTotals, 60000);
+    setInterval(function () { if (wasDark && !nbDark()) { wasDark = false; poll(); } }, 250);
     streams();
     /* per-frame hook: wrap the tick chain like cinema.js; fall back to rAF on
        pages without a scene tick (nexus) */
@@ -414,7 +426,15 @@
     (function wrap() {
       var prev = window.netSceneTick;
       if (typeof prev !== 'function') {
-        if (!hooked && LITE) { hooked = true; (function loop(now) { requestAnimationFrame(loop); var d = last < 0 ? 0.016 : Math.min(0.5, (now - last) / 1000); last = now; try { frameTick(d); } catch (e) { } })(performance.now()); return; }
+        if (!hooked && LITE) {
+          hooked = true;
+          (function loop(now) {
+            /* no frame counter on a dark screen; look again twice a second */
+            if (nbDark()) { last = -1; setTimeout(function () { requestAnimationFrame(loop); }, 500); return; }
+            requestAnimationFrame(loop); var d = last < 0 ? 0.016 : Math.min(0.5, (now - last) / 1000); last = now; try { frameTick(d); } catch (e) { }
+          })(performance.now());
+          return;
+        }
         setTimeout(wrap, 300); return;
       }
       hooked = true;

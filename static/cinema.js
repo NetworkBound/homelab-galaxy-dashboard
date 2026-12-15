@@ -186,7 +186,21 @@
       uDither:  { value: 1.0 },
       tGrain:   { value: null },
       uGrainTex: { value: 0 },
-      uGrainOff: { value: new THREE.Vector2(0, 0) }
+      uGrainOff: { value: new THREE.Vector2(0, 0) },
+      /* the wake reveal through fx.reveal, a keyhole on the flashing core,
+         and the blue-noise dither before the 8-bit write */
+      tRev:     { value: null },
+      uRevOn:   { value: 0 },
+      uRevTex:  { value: 0 },
+      uRev:     { value: 2 },
+      uRevF:    { value: 0.18 },
+      uRevK:    { value: 0.5 },
+      uRevC:    { value: new THREE.Vector2(0.5, 0.5) },
+      uKeyR:    { value: 0 },
+      tBlue:    { value: null },
+      uBlueOn:  { value: 0 },
+      uBlueOff: { value: new THREE.Vector2(0, 0) },
+      uBlueSw:  { value: 0 }
     },
     vertexShader: [
       'varying vec2 vUv;',
@@ -201,6 +215,8 @@
       'uniform vec2  uTexel; uniform float uFxaa; uniform vec2 uPx;',
       'uniform float uKnee2, uWhite2, uDither;',
       'uniform sampler2D tGrain; uniform float uGrainTex; uniform vec2 uGrainOff;',
+      'uniform sampler2D tRev; uniform float uRevOn, uRevTex, uRev, uRevF, uRevK, uKeyR; uniform vec2 uRevC;',
+      'uniform sampler2D tBlue; uniform float uBlueOn, uBlueSw; uniform vec2 uBlueOff;',
       /* ACES filmic (Hill's RRT+ODT fit, the same curve three applied per material
          before 2026-10-08), now applied ONCE to the whole HDR frame */
       'vec3 rrtOdt(vec3 v){ vec3 a = v * (v + 0.0245786) - 0.000090537; vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081; return a / b; }',
@@ -373,9 +389,28 @@
       '  col += g * uGrain * (1.0 - l2 * 0.6);',
       /* 2-step dither before the 8-bit swapchain: +-1 LSB, decorrelated from the grain, so a
          dark sky gradient never posterises */
-      '  col += (hash(uv * uRes * 2.113 + 3.7 + fract(uTime * 1.31) * 17.9) - 0.5) * (2.0 / 255.0) * uDither;',
+      /* camera-safe dither - fx.bluenoise (void-and-cluster, 128^2 x 4 channels) at
+         +-0.75 LSB, offset and channel-rotated every frame: no white-noise clumps for a phone's
+         encoder to block up, no fixed pattern. The hash dither stays as the fallback until it loads. */
+      '  if (uBlueOn > 0.5) {',
+      '    vec4 bn = texture2D(tBlue, (gl_FragCoord.xy + uBlueOff) / 128.0);',
+      '    vec3 b3 = uBlueSw < 0.5 ? bn.rgb : uBlueSw < 1.5 ? bn.gba : uBlueSw < 2.5 ? bn.bar : bn.arg;',
+      '    col += (b3 - 0.5) * (1.5 / 255.0) * uDither;',
+      '  } else col += (hash(uv * uRes * 2.113 + 3.7 + fract(uTime * 1.31) * 17.9) - 0.5) * (2.0 / 255.0) * uDither;',
 
       '  col += tear * vec3(0.55, 0.72, 0.95);',
+      /* wake reveal: fx.reveal is the time each pixel appears (centre first, out along two
+         log-spiral arms, histogram-equalised); a pixel shows once uRev passes its value, through a
+         feather of uRevF (>= 0.12 of the mask range: a soft edge, never mock3's hard blotches).
+         The mask is centred on the flashing core (uRevC) and the keyhole uKeyR (fraction of the
+         frame height) keeps that core visible from the first frame. uRev < 0, uKeyR 0 = black. */
+      '  if (uRevOn > 0.5) {',
+      '    vec2 dq = (vUv - uRevC) * vec2(uRes.x / max(uRes.y, 1.0), 1.0);',
+      '    float m = uRevTex > 0.5 ? texture2D(tRev, dq * uRevK + 0.5).r : clamp(length(dq) * uRevK * 2.0, 0.0, 1.0);',
+      '    float vis = smoothstep(m - 0.5 * uRevF, m + 0.5 * uRevF, uRev);',
+      '    if (uKeyR > 0.0) vis = max(vis, 1.0 - smoothstep(0.45 * uKeyR, uKeyR, length(dq)));',
+      '    col *= vis;',
+      '  }',
       '  if (uBar > 0.0 && (uv.y < uBar || uv.y > 1.0 - uBar)) col = vec3(0.0);',
       '  gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);',
       '}'
@@ -389,6 +424,7 @@
     window.composer.addPass(C.pass);
     window.CINEMA_PASS = C.pass;
     if (HDR) grainV2(0);
+    fxV3(0);
     if (RS_PIN) { var pi = 0; for (var i = 0; i < RS_LADDER.length; i++) if (Math.abs(RS_LADDER[i] - RS_PIN) < Math.abs(RS_LADDER[pi] - RS_PIN)) pi = i; C.rsIdx = pi; }
     rsApply(RS_PIN || RS_LADDER[C.rsIdx], true);
     window.addEventListener('resize', function () { setTimeout(function () { rsApply(C.ss, true); }, 60); });
@@ -407,6 +443,26 @@
         t.wrapS = t.wrapT = THREE.RepeatWrapping; out[i] = t;
         if (!--left && !bad) { C.grainTex = out; C.u.tGrain.value = out[0]; C.u.uGrainTex.value = 1; }
       }, undefined, function () { bad = true; --left; });
+    });
+  }
+  /* fx.reveal and fx.bluenoise of the manifest's v3 block. Without the keys the
+     reveal falls back to a radial mask and the dither to the hash; the same code runs either way. */
+  function fxV3(tries) {
+    var M = window.NB_G2MAN;
+    if (M === undefined) { if (tries < 120) setTimeout(function () { fxV3(tries + 1); }, 500); return; }
+    var fx = M && M.v3 && M.v3.fx;
+    if (!fx || !C.u) return;
+    function ld(e, cb) {
+      var f = e && e.file; if (typeof f !== 'string') return;
+      new THREE.TextureLoader().load('/static/assets/galaxy2/' + f, cb);
+    }
+    ld(fx.reveal, function (t) {
+      t.encoding = THREE.LinearEncoding; t.generateMipmaps = false; t.minFilter = t.magFilter = THREE.LinearFilter;
+      t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping; C.u.tRev.value = t; C.u.uRevTex.value = 1;
+    });
+    if (!/[?&]dither=hash/.test(location.search)) ld(fx.bluenoise, function (t) {
+      t.encoding = THREE.LinearEncoding; t.generateMipmaps = false; t.minFilter = t.magFilter = THREE.NearestFilter;
+      t.wrapS = t.wrapT = THREE.RepeatWrapping; C.u.tBlue.value = t; C.u.uBlueOn.value = 1;
     });
   }
   function sizePass() {
@@ -1138,6 +1194,49 @@
     }
   }
 
+  /* ======================= per-stop exposure =======================
+     A phone filming the wall wants every hold between 38 and 75 of 255 (mean screen luma); the earlier
+     single exposure left the Internet / Security / core stops at 15-30 and Websites near 70. Each stop
+     keeps its OWN exposure, learned from the screen it actually draws (NB_PIXELS' 2 Hz readback mean,
+     the same sample lightsync uses): while the camera holds a stop (from 0.8 s after arrival) its gain
+     steps a quarter of the way toward AE_T every sample, so it settles in a lap or two and then stays
+     put - no hunting inside a hold. A leg blends from the stop it leaves to the stop it reaches, so
+     there is never a jump. A multiplier on the grade's exposure (uExpo, ahead of its knee), capped
+     AE_MIN..AE_MAX; the highlight shoulder still caps every peak under 232. ?ae=off keeps the
+     fixed exposure. (The wall runs the grade's 8-bit tone branch - uHdr stays 0 - so uPre would
+     do nothing; uExpo acts in either branch.) */
+  var AE_ON = !/[?&]ae=off/.test(location.search), AE_T = 52, AE_MIN = 0.85, AE_MAX = 3.4;
+  var AE = { g: {}, cur: 1, lastAt: 0, n: 0, saved: 0 };
+  /* the learned gains survive a reload (the first lap after a restart is already exposed) */
+  try { var sv = JSON.parse(localStorage.getItem('nbAeGain') || 'null'); if (sv && typeof sv === 'object') Object.keys(sv).forEach(function (k) { var v = +sv[k]; if (v >= AE_MIN && v <= AE_MAX) AE.g[k] = v; }); } catch (e) { }
+  function aeGain(k) { return AE.g[k] || 1; }
+  function aeTick(t, dt) {
+    if (!AE_ON || !C.u || window.__aeOff) return;
+    var NS = window.NETSCENE, TR = NS && NS.tour, P = window.NB_PIXELS;
+    if (!TR || !TR.stops || !TR.stops.length || TR.manual) return;
+    var here = TR.stops[TR.idx] || {}, g;
+    if (TR.phase === 'travel') {
+      var to = TR.stops[TR.next] || {}, s = Math.max(0, Math.min(1, (t - TR.t0) / (TR.travelT || 1)));
+      s = s * s * (3 - 2 * s);
+      g = aeGain(here.key) + (aeGain(to.key) - aeGain(here.key)) * s;
+    } else {
+      g = aeGain(here.key);
+      var L = P && P.luma ? P.luma() : null, held = t - (TR.tHold || 0);
+      var dark = (window.NB_DARK && NB_DARK.state !== 'awake') || !!(NS.moment);   // a moment's flash is not the stop's light
+      if (L && L[0] >= 0 && L[1] > AE.lastAt && held > 0.8 && !dark && !(C.rev)) {
+        AE.lastAt = L[1];
+        /* the sample includes the arrival bump only in the first 0.4 s (excluded above); the display
+           mean moves roughly with gain^0.75 through the filmic curve */
+        var want = g * Math.pow(AE_T / Math.max(4, L[0]), 0.75);
+        want = Math.max(AE_MIN, Math.min(AE_MAX, want));
+        AE.g[here.key] = g + (want - g) * 0.25; AE.n++;
+        if (t - AE.saved > 30) { AE.saved = t; try { localStorage.setItem('nbAeGain', JSON.stringify(AE.g)); } catch (e) { } }
+      }
+    }
+    AE.cur = AE.cur + (g - AE.cur) * (1 - Math.exp(-dt / 0.12));
+  }
+  C.ae = function () { return { on: AE_ON, cur: +AE.cur.toFixed(3), n: AE.n, g: JSON.parse(JSON.stringify(AE.g)) }; };
+
   /* ======================= the tick ======================= */
 
   function tick(t, dt) {
@@ -1178,6 +1277,7 @@
       C.u.uGrainOff.value.set((Math.random() * 256) | 0, (Math.random() * 256) | 0);
     }
     C.u.uGlitch.value = C.glitchV || 0;
+    if (C.u.uBlueOn.value) { C.u.uBlueOff.value.set((Math.random() * 128) | 0, (Math.random() * 128) | 0); C.u.uBlueSw.value = (C.u.uBlueSw.value + 1) % 4; }
     C.u.uSpeed.value = C.on && !C.degraded
       ? clamp(C.speed * BLUR_GAIN, 0, BLUR_MAX) : 0;
     /* chromatic aberration only while a leg is flying (eased in / out over ~0.3 s) */
@@ -1188,7 +1288,8 @@
        the camera lands on, on top of whatever the mode's exposure is */
     var G2 = C.cinema ? CINEMA : GRADE, ae = C.arriveAt == null ? 9 : t - C.arriveAt, bump = 0;
     if (ae >= 0 && ae < ARRIVE_S) { var q = 1 - ae / ARRIVE_S; bump = q * q; }
-    C.u.uExpo.value = (HDR ? G2.expo * (C.mk ? C.mk.expo : 1) : 0.94) * Math.pow(2, ARRIVE_EV * bump);
+    aeTick(t, dt);
+    C.u.uExpo.value = (HDR ? G2.expo * (C.mk ? C.mk.expo : 1) : 0.94) * Math.pow(2, ARRIVE_EV * bump) * (AE_ON ? AE.cur : 1);
 
     renderCaption();
 
@@ -1254,6 +1355,24 @@
   C.move = MV;
   /* netscene calls this on the arrival frame (the light beat): the exposure payoff */
   C.arrive = function () { C.arriveAt = C.t; };
+  /* The wake reveal, driven by netscene.js every frame of a wake.
+     revealSet(p, keyR, cx, cy): p = reveal progress (< 0 nothing, > 1 + feather everything),
+     keyR = keyhole radius around the flashing core (fraction of the frame height), cx / cy =
+     the core's screen position (0..1, y up). revealSet(null) = off (the normal frame). */
+  C.revealSet = function (p, keyR, cx, cy) {
+    if (!C.u) return false;
+    if (p === null || p === undefined) { C.u.uRevOn.value = 0; C.rev = null; return true; }
+    var a = window.innerWidth / Math.max(1, window.innerHeight);
+    if (cx !== undefined && cy !== undefined) C.u.uRevC.value.set(clamp(cx, 0, 1), clamp(cy, 0, 1));
+    var c = C.u.uRevC.value, dmax = 0;
+    /* the mask covers every corner of the frame from the core: its radius 0.5 reaches the farthest one */
+    for (var i = 0; i < 4; i++) { var dx = ((i & 1) - c.x) * a, dy = ((i >> 1) - c.y); dmax = Math.max(dmax, Math.sqrt(dx * dx + dy * dy)); }
+    C.u.uRevK.value = 0.5 / Math.max(0.2, dmax);
+    C.u.uRevOn.value = 1; C.u.uRev.value = p; C.u.uKeyR.value = Math.max(0, keyR || 0);
+    C.rev = { p: p, key: keyR || 0 };
+    return true;
+  };
+  C.revealFeather = function () { return C.u ? C.u.uRevF.value : 0.14; };
   /* CINEMA.lockGrade(true) - the wall's grade and bloom belong to this file; a locked
      cinemaSet() honours exposure only. Showtime's night / alert looks come through setMode()
      below (its presets carry no exposure key, so that lever alone would leave them dead) */
@@ -1311,7 +1430,7 @@
     var prev = window.netSceneTick;
     if (typeof prev !== 'function') { setTimeout(wrap, 300); return; }
     var last = -1;
-    window.netSceneTick = function (t, dt) {
+    var w2 = function (t, dt) {
       try { prev(t, dt); }
       finally {
         var d = last < 0 ? 0.016 : Math.min(0.5, Math.max(0.001, t - last));
@@ -1319,6 +1438,9 @@
         try { tick(t, d); } catch (e) { /* never take the scene down */ }
       }
     };
+    /* carry the markers netscene_exo / netscene_flows look for, or their self-healing wrap
+       wraps again on top of this one and their tick runs twice a frame */
+    w2.__exo = prev.__exo; w2.__flows = prev.__flows; window.netSceneTick = w2;
     applyMode();
   })();
 })();

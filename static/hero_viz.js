@@ -16,6 +16,8 @@
      * right: Problems - a severity strip (one segment per host, red / amber),
        the worst problem in one line.
      * the legend is retired (stream colour and width speak for themselves).
+     * dark: every timer here skips its work while NB_DARK is dark|deep, and refreshes
+       everything on the way out.
    Nothing is dropped: a click (or tap) on a panel opens its full detail in
    place for 15 s (every row the v11 panel had, plus more), and the tour stops
    and body cards keep all the rest. Same type rules: Inter, 11/12/13/15 px,
@@ -369,13 +371,29 @@
     try { stack(); } catch (e) { }
   }
 
+  /* dark: skip every timer while the room is dark, refresh all on the way out */
+  function nbDark() {
+    var D = window.NB_DARK, b = document.body;
+    if (D && D.state) return D.state === 'dark' || D.state === 'deep';
+    return !!b && (b.classList.contains('nb-dark') || b.classList.contains('nb-deep'));
+  }
+  function lit(fn) { return function () { if (!nbDark()) fn(); }; }
+
   mount();
   [V.comp, V.aud, V.prob].forEach(function (p) { fold(p.querySelector('.fw')); });
   fold(V.comp.querySelector('.hudm'));
   follow();
   tick();
-  setInterval(tick, 1000);
-  fetchGpu(); setInterval(fetchGpu, 15000);
-  fetchShow(); setInterval(fetchShow, 10000);
-  window.HERO_VIZ = { v: 12, state: V, refresh: tick };
+  setInterval(lit(tick), 1000);
+  fetchGpu(); setInterval(lit(fetchGpu), 15000);
+  fetchShow(); setInterval(lit(fetchShow), 10000);
+  (function watchDark() {
+    var was = nbDark();
+    setInterval(function () {
+      var d = nbDark();
+      if (was && !d) { try { fetchGpu(); fetchShow(); tick(); } catch (e) { } }
+      was = d;
+    }, 250);
+  })();
+  window.HERO_VIZ = { v: 13, state: V, refresh: tick };
 })();

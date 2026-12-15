@@ -75,28 +75,25 @@ body.nb-boot #c{opacity:0}
   background:radial-gradient(ellipse 120% 80% at 50% 42%,#0a1b3d 0,#040b1e 34%,#01030a 74%,#000 100%);
   opacity:1;transition:opacity .9s ease .35s}
 body:not(.nb-boot) #nbveil{opacity:0}
-/* ---- asleep (2026-10-05) ------------------------------------------
-   The room is empty: the render loop stops (presence guard), but it used
-   to leave a frozen mid-flight frame with "APPROACHING ..." and a LIVE
-   timecode stuck in the past. Now the scene settles to a dim still (the
-   loop keeps drawing through the 2.4 s fade, then stops), every transient
-   banner leaves, and one quiet STANDBY line says what is going on. Waking
-   lifts the dim with the same 1.6 s curve as the dressed boot reveal. */
-body.nb-asleep #c{opacity:.2;transition:opacity 2.4s ease}
-/* the scene's text layer (netscene.js paints labels on #nblbl) sleeps and boots with the scene */
+/* ---- dark / deep / wake ----
+   The room is empty: the whole wall (scene AND HUD) fades to pure black over 2 s under #nbdark,
+   the last frame drawn is black, the render loop stops and every HUD timer pauses; after the
+   fade everything but #nbdark is visibility:hidden, so nothing repaints (0 screencast frames).
+   After 10 min the WebGL context is released (body.nb-deep). Waking is the reveal in the grade
+   (cinema.js): black, a core flash, the scene through fx.reveal over one bar, the HUD fading in
+   over the last 0.6 s (body.nb-waking holds it at 0 until then). nb-asleep stays the watchdog's
+   marker whenever the state is not awake. */
 #nblbl{transition:opacity 1.6s cubic-bezier(.25,.6,.25,1)}
 body.nb-boot #nblbl{opacity:0}
-body.nb-asleep #nblbl{opacity:.2;transition:opacity 2.4s ease}
-body.nb-asleep #cin,body.nb-asleep #st-live,body.nb-asleep #st-alert,body.nb-asleep #alerts,
-body.nb-asleep #tip,body.nb-asleep #st-frame{opacity:0 !important;transition:opacity 1.2s ease}
-body.nb-asleep #herotop,body.nb-asleep #herobot,body.nb-asleep .st,body.nb-asleep #title,
-body.nb-asleep #railL,body.nb-asleep #railR,body.nb-asleep #stat,body.nb-asleep #data,body.nb-asleep #st-alist,
-body.nb-asleep #h-aud{opacity:.45 !important;transition:opacity 2.4s ease}
-#nbsleep{position:fixed;left:0;right:0;bottom:calc(var(--sy) + 150px);z-index:9;pointer-events:none;text-align:center;
-  font:400 13px/1.6 var(--ui-font);letter-spacing:0;color:var(--t2);
-  opacity:0;transition:opacity 1.2s ease}
-#nbsleep b{display:block;font-weight:500;font-size:15px;color:var(--t1);margin-bottom:2px}
-body.nb-asleep #nbsleep{opacity:1;transition:opacity 2.4s ease 1.2s}
+#nbdark{position:fixed;inset:0;z-index:80;pointer-events:none;background:#000;opacity:0}
+body.nb-dark #nbdark{opacity:1;transition:opacity 2s linear}
+/* a deep wake keeps the black cover until the restored context has drawn its first (black) frame: a
+   restored canvas can show one white frame before it */
+body.nb-cover #nbdark{opacity:1 !important;transition:none !important}
+html.nb-darkbg,html.nb-darkbg body{background:#000}
+body.nb-darkdone>*:not(#nbdark){visibility:hidden !important}
+body.nb-waking>*:not(#c):not(#nbdark){opacity:0 !important;transition:none !important}
+body.nb-hudin>*:not(#c):not(#nbdark){transition:opacity .6s ease !important}
 /* showtime.js rewrites the LIVE pill's frame counter 60x a second: keep that
    style/layout work inside the pill instead of re-checking the whole HUD */
 #st-live{contain:layout style}
@@ -476,7 +473,7 @@ body:not(.hero) #st-ai,body:not(.hero) #st-emby,body:not(.hero) #h-aud{display:n
 </style></head><body class="nb-boot">
 <div id="nbveil"><div class="mk" id="nbveil-brand"></div></div>
 
-<div id="nbsleep"><b>Standby</b>The room is empty. The wall resumes when someone walks in.</div>
+<div id="nbdark"></div>
 <canvas id="c"></canvas>
 
 <div id="railL">
@@ -510,7 +507,7 @@ body:not(.hero) #st-ai,body:not(.hero) #st-emby,body:not(.hero) #h-aud{display:n
 
 <script>window.NP_NO_AUTOPOLL=true;</script>
 <script src="/static/config.js?v=2"></script>
-<script src="/static/new_panels.js?v=2"></script>
+<script src="/static/new_panels.js?v=3"></script>
 <script src="/static/vendor/three.min.js"></script>
 <script src="/static/vendor/OrbitControls.js"></script>
 <script src="/static/vendor/CopyShader.js"></script>
@@ -653,6 +650,21 @@ const rndr=new THREE.WebGLRenderer({canvas:c,antialias:false,powerPreference:'hi
    works on that HDR image (only genuinely bright light crosses its threshold), and
    cinema.js's grade applies one exposure + one filmic curve to everything at once.
    ?hdr=off restores the old path (A/B). Needs EXT_color_buffer_float (WebGL2). */
+/* a restored context outlives every GL object of the one before it, but three's dispose
+   listeners (and ours) still hold the old ones: disposing a pre-loss geometry / texture after a restore
+   called gl.delete* on an object "that does not belong to this context" (66 warnings in one burst).
+   Every GL object is stamped with the context generation it was made in; a delete of an
+   object from an earlier generation is dropped (its context is gone, so is the object). */
+(function(){const gl=rndr.getContext();if(!gl)return;let gen=0;
+  window.NB_GLGEN={bump:function(){gen++;},gen:function(){return gen;},dropped:0};
+  ['Buffer','Texture','Framebuffer','Renderbuffer','VertexArray','Program','Shader','Query','Sampler'].forEach(function(n){
+    const c=gl['create'+n],d=gl['delete'+n];if(typeof c!=='function'||typeof d!=='function')return;
+    gl['create'+n]=function(){const o=c.apply(gl,arguments);if(o)try{o.__nbGen=gen;}catch(e){}return o;};
+    gl['delete'+n]=function(o){if(o&&(o.__nbGen||0)!==gen){NB_GLGEN.dropped++;return;}return d.call(gl,o);};});
+  const fs=gl.fenceSync,ds=gl.deleteSync;
+  if(fs&&ds){gl.fenceSync=function(){const o=fs.apply(gl,arguments);if(o)try{o.__nbGen=gen;}catch(e){}return o;};
+    gl.deleteSync=function(o){if(o&&(o.__nbGen||0)!==gen){NB_GLGEN.dropped++;return;}return ds.call(gl,o);};}
+})();
 const NB_HDR=window.NB_HDR=!/[?&]hdr=off/.test(location.search)&&rndr.capabilities.isWebGL2&&rndr.extensions.has('EXT_color_buffer_float');
 if(NB_HDR){rndr.toneMapping=THREE.NoToneMapping;rndr.toneMappingExposure=1;}
 else{rndr.toneMapping=THREE.ACESFilmicToneMapping;rndr.toneMappingExposure=1.2;}
@@ -732,7 +744,7 @@ async function pollGpu(){try{const j=await (await fetch('/api/gpu')).json();GPU=
 /* "Guests running N / M" from ONE list (2026-10-09): d.running ignored guests on a
    newly added Proxmox node while the total counted them (102 / 125). Both now count
    the same set: every guest plus each AI server host, running = status running. */
-function guestCounts(d){const L=(d&&d.guests||[]).concat((d&&d.ai_servers||[]).map(s=>({status:s.up?'running':'stopped'})));
+function guestCounts(d){const c=d&&d.counts&&d.counts.guests;if(c&&c.total!=null)return {run:c.running,tot:c.total};const L=(d&&d.guests||[]).concat((d&&d.ai_servers||[]).map(s=>({status:s.up?'running':'stopped'})));
   return {run:L.filter(g=>g&&g.status==='running').length,tot:L.length};}
 function aiServerPlanets(servers){
   const out=[];
@@ -802,7 +814,15 @@ async function gpuHist(){try{const a=await (await fetch('/api/history?metric=gpu
   const el=document.getElementById('gpuhist');if(el)el.innerHTML='<div style="color:#7e93ab;font-size:9px;letter-spacing:1px;margin-bottom:2px">UTIL HISTORY · 2h</div>'+spark(a.map(x=>x.util),232,22,'#ff4fa3')+spark(b.map(x=>x.util),232,22,'#5ad7ff');}catch(e){}}
 async function netHist(){try{const n=await (await fetch('/api/history?metric=net&mins=120')).json();const el=document.getElementById('nethist');
   if(el&&n.length)el.innerHTML='<div style="color:#7e93ab;font-size:9px;letter-spacing:1px;margin:4px 0 2px">WAN ↓ Mbps · CLIENTS · 2h</div>'+spark(n.map(x=>x.rx),232,18,'#37f5a0')+spark(n.map(x=>x.clients),232,16,'#9b8cff');}catch(e){}}
-pollGpu();pollAll();gpuHist();netHist();setInterval(pollGpu,2500);setInterval(pollAll,6000);setInterval(refreshCams,1300);setInterval(refreshHud,1600);setInterval(gpuHist,20000);setInterval(netHist,20000);
+/* every HUD poll and repaint pauses while the wall is dark (nbAwake() is false); only the
+   presence SSE (and the moments SSE, which only talks while someone is in the room) stays open.
+   The wake refreshes them at once, so the HUD that fades in at the end of the reveal is current. */
+function nbAwake(){const s=window.NB_DARK&&NB_DARK.state;return !s||s==='awake'||s==='waking';}
+pollGpu();pollAll();gpuHist();netHist();
+setInterval(()=>{if(nbAwake())pollGpu();},2500);setInterval(()=>{if(nbAwake())pollAll();},6000);
+setInterval(()=>{if(nbAwake())refreshCams();},1300);setInterval(()=>{if(nbAwake())refreshHud();},1600);
+setInterval(()=>{if(nbAwake())gpuHist();},20000);setInterval(()=>{if(nbAwake())netHist();},20000);
+window.NB_HUD_REFRESH=function(){pollGpu();pollAll();gpuHist();netHist();refreshHud();};
 
 function spark(vals,w,h,color){if(!vals||vals.length<2)return '<div style="color:#6d84a0;font-size:9px">collecting…</div>';
   const mn=Math.min(...vals),mx=Math.max(...vals,mn+1),rng=(mx-mn)||1;
@@ -830,7 +850,12 @@ function animate(now){
   // Room is empty: stop the rAF chain instead of scheduling another frame.
   // A presence SSE event flips RENDER_ACTIVE back and restarts it. Never
   // pause mid-DOOM-takeover even if presence lags the last keypress.
-  if(!RENDER_ACTIVE&&!doomActive()&&now>=SLEEP_STOP_AT){_animRunning=false;return;}
+  // the loop's last frame before it stops is drawn black (NB_DARK.lastBlack), so the
+  // canvas the wake uncovers holds black, never the scene as it was 2 s into the fade.
+  if(!RENDER_ACTIVE&&!doomActive()&&now>=SLEEP_STOP_AT){
+    if(NB_DARK.blackDrawn){_animRunning=false;NB_DARK.stopped=performance.now();return;}
+    NB_DARK.lastBlack=true;}
+  if(NB_DARK.lost){_animRunning=false;return;}      // deep: nothing may touch the lost context
   requestAnimationFrame(animate);
   const dt=Math.min(clock.getDelta(),.05),t=clock.getElapsedTime();
   if(window.netSceneTick){try{window.netSceneTick(t,dt);}catch(e){console.error(e);window.netSceneTick=null;}}
@@ -848,12 +873,15 @@ function animate(now){
   // (bloom itself is owned by cinema.js; the beat is handed over below
   // with CINEMA.beat, and only a fallback touches it here)
   if(!window.CINEMA){beatFlash=Math.max(0,beatFlash-dt*0.8);bloom.strength=BLOOM_BASE+beatFlash*0.9+(beatSev>=3?0.4:0);}
+  if(NB_DARK.lastBlack&&window.CINEMA&&CINEMA.revealSet)CINEMA.revealSet(-1,0);   // the black frame
   NB_PERF.begin();
   composer.render();
   // scene text is drawn AFTER bloom + grade, straight to the screen (netscene.js renderOverlay)
   if(window.NETSCENE&&NETSCENE.renderOverlay){try{NETSCENE.renderOverlay();}catch(e){NETSCENE.renderOverlay=null;}}
   NB_PERF.end();
   if(NB_PIXELS)NB_PIXELS.afterFrame();
+  if(NB_DARK.lastBlack){NB_DARK.lastBlack=false;NB_DARK.blackDrawn=true;}
+  NB_DARK.frame(now);
   if(!NB_BOOT.done)NB_BOOT.frame(now);}
 /* GPU frame time, measured, not guessed: rAF keeps reporting 60 fps while the
    compositor drops frames under GPU contention (the wall's GPU also runs Ollama),
@@ -864,7 +892,14 @@ function animate(now){
 const NB_PERF=window.NB_PERF=(function(){
   const gl=rndr.getContext();let ext=null;try{ext=gl.getExtension('EXT_disjoint_timer_query_webgl2');}catch(e){}
   const N=120,ring=new Float32Array(N),tmp=new Float32Array(N),pool=[],pend=[];
-  const P={ext:!!ext,n:0,ri:0,cur:null,f:0,lastAt:0,dropped:0};const born=[];
+  const P={ext:!!ext,n:0,ri:0,cur:null,f:0,lastAt:0,dropped:0,resets:0};const born=[];
+  /* a lost context invalidates every query object and the extension object itself
+     (after restoreContext, beginQuery on the old ext target failed for good: "invalid target",
+     then "too many errors" - NB_PERF goes blind). reset() forgets them WITHOUT a GL call
+     (the context they belong to is gone) and re-acquires the extension on the restored context. */
+  P.reset=function(lost){pool.length=0;pend.length=0;born.length=0;P.cur=null;
+    if(lost){ext=null;P.ext=false;return;}
+    try{ext=gl.getExtension('EXT_disjoint_timer_query_webgl2');}catch(e){ext=null;}P.ext=!!ext;P.resets++;};
   /* DEADLOCK FIX (2026-10-05): poll() ran only from end(), and end() returned
      early when no query was open; begin() refuses once 6 are pending (easily
      reached during the boot warm-up, when results lag). So after one slow
@@ -878,7 +913,8 @@ const NB_PERF=window.NB_PERF=(function(){
   P.poll=function(){while(pend.length){const q=pend[0];if(!gl.getQueryParameter(q,gl.QUERY_RESULT_AVAILABLE)){
         if(P.f-born[0]>90){pend.shift();born.shift();try{gl.deleteQuery(q);}catch(e){}P.dropped++;continue;}break;}
       const bad=gl.getParameter(ext.GPU_DISJOINT_EXT),ns=gl.getQueryParameter(q,gl.QUERY_RESULT);pend.shift();born.shift();pool.push(q);
-      if(!bad){ring[P.ri]=ns/1e6;P.ri=(P.ri+1)%N;P.n++;P.lastAt=performance.now();}}};
+      if(!bad){ring[P.ri]=ns/1e6;P.ri=(P.ri+1)%N;P.n++;P.lastAt=performance.now();
+        const D=window.NB_DARK;if(D&&D.firstFrameAt&&!D.perfAt&&P.lastAt>D.firstFrameAt)D.perfAt=P.lastAt;}}};
   /* percentile over the newest k samples (k<=N), allocation-free */
   P.pct=function(p,k){k=Math.min(k||60,P.n,N);if(!k)return -1;for(let i=0;i<k;i++)tmp[i]=ring[(P.ri-1-i+N)%N];
     const a=tmp.subarray(0,k);a.sort();return a[Math.min(k-1,Math.floor(p*k))];};
@@ -899,24 +935,31 @@ const NB_PERF=window.NB_PERF=(function(){
 const NB_PIXELS=window.NB_PIXELS=(function(){
   const gl=rndr.getContext();if(typeof WebGL2RenderingContext==='undefined'||!(gl instanceof WebGL2RenderingContext))return null;
   const NB=3,S=[];        // in-flight readbacks: {pbo, fence, W, H}
-  let fbo=null,rb=null,w=0,h=0,want=0,buf=null,ready=null;
+  let fbo=null,rb=null,w=0,h=0,want=0,buf=null,ready=null,got=0,gotAt=0,lum=-1,lumAt=0;
   function ensure(W,H){if(W===w&&H===h)return;w=W;h=H;
     if(!fbo){fbo=gl.createFramebuffer();rb=gl.createRenderbuffer();}
     gl.bindRenderbuffer(gl.RENDERBUFFER,rb);gl.renderbufferStorage(gl.RENDERBUFFER,gl.RGBA8,W,H);gl.bindRenderbuffer(gl.RENDERBUFFER,null);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,fbo);gl.framebufferRenderbuffer(gl.DRAW_FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.RENDERBUFFER,rb);
     buf=new Uint8Array(W*H*4);}
   return {
+    /* after a context loss the framebuffer, renderbuffer, PBOs and fences are dead objects;
+       forget them without a GL call, the next request() rebuilds the blit target */
+    reset:function(){S.length=0;fbo=null;rb=null;w=0;h=0;want=0;ready=null;},
     /* true when a readback slot is free: lightsync only asks then */
     ready:function(){return S.length<NB;},
     /* returns the newest finished sample (or null) and asks for a fresh one */
     request:function(W,H){want=[W,H];const r=ready;ready=null;return r;},
     slots:function(){return S.length;},   // QA: readbacks in flight
+    got:function(){return [got,gotAt];},
+    /* mean screen luma (0-255) of the newest sample and when it was taken (cinema.js exposure) */
+    luma:function(){return [lum,lumAt];},   // QA: samples harvested (resumes after a restore)
     afterFrame:function(){
       try{
         /* harvest every finished readback, oldest first, and retire its buffer */
         for(let i=0;i<S.length;){const s=S[i],st=gl.clientWaitSync(s.fence,0,0);if(st===gl.TIMEOUT_EXPIRED){i++;continue;}
           gl.deleteSync(s.fence);
-          if(st!==gl.WAIT_FAILED&&s.W===w&&s.H===h){gl.bindBuffer(gl.PIXEL_PACK_BUFFER,s.pbo);gl.getBufferSubData(gl.PIXEL_PACK_BUFFER,0,buf);gl.bindBuffer(gl.PIXEL_PACK_BUFFER,null);ready=buf;}
+          if(st!==gl.WAIT_FAILED&&s.W===w&&s.H===h){gl.bindBuffer(gl.PIXEL_PACK_BUFFER,s.pbo);gl.getBufferSubData(gl.PIXEL_PACK_BUFFER,0,buf);gl.bindBuffer(gl.PIXEL_PACK_BUFFER,null);ready=buf;got++;gotAt=performance.now();
+            {let a=0;for(let k=0;k<buf.length;k+=8)a+=0.2126*buf[k]+0.7152*buf[k+1]+0.0722*buf[k+2];lum=a/(buf.length/8);lumAt=gotAt;}}
           gl.deleteBuffer(s.pbo);S.splice(i,1);}
         if(!want||S.length>=NB)return;          // every slot in flight: the request waits for a later frame
         const W=want[0],H=want[1];want=0;ensure(W,H);
@@ -971,18 +1014,95 @@ let beatFlash=0,beatSev=0;const BLOOM_BASE=bloom.strength;
 // dt of the whole pause, but it also ADDS that gap to Clock.elapsedTime — and the
 // tour/shaders key off elapsed time, so the scene fast-forwarded the moment the
 // room was occupied again. Restoring elapsedTime makes a pause invisible.
-function wakeRender(){if(!_animRunning){_animRunning=true;const keep=clock.elapsedTime;clock.getDelta();clock.elapsedTime=keep;requestAnimationFrame(animate);}}
+function wakeRender(){if(!_animRunning&&!NB_DARK.lost){_animRunning=true;const keep=clock.elapsedTime;clock.getDelta();clock.elapsedTime=keep;requestAnimationFrame(animate);}}
+/* ---- dark, deep and the wake ------------------------------------------------------------
+   awake  -> presence false -> dark: #nbdark fades the whole wall to black over 2 s while the scene
+             keeps drawing; then one black frame, the loop stops, every HUD timer is paused
+             (nbAwake) and the page is visibility:hidden under the black (no repaint at all).
+   dark   -> 10 min (?deepms= to test it) -> deep: WEBGL_lose_context releases the context.
+   *      -> presence true -> waking: (deep: restoreContext, rebuild what context loss breaks)
+             the first frame is black with the current stop's core flashing; netscene.js runs the
+             reveal (one bar), fades the HUD in over its last 0.6 s, plays the replay moments and
+             hands back to the tour -> awake.
+   window.NB_DARK = {state, since, restores, lastWakeMs} (+ QA fields); body.nb-dark (dark),
+   body.nb-deep (deep), body.nb-asleep whenever state != awake (the watchdog's marker). The page
+   answers Runtime.evaluate in every state. A restore that has not drawn a frame in 4 s reloads
+   the page (same URL, so the watchdog still sees a dashboard). */
+const NB_DARK=window.NB_DARK=(function(){
+  const Q=location.search,DEEP_MS=+((/[?&]deepms=(\d+)/.exec(Q)||[])[1])||600000,FADE_MS=2000,RELOAD_MS=4000;
+  const D={state:'awake',since:Date.now(),restores:0,lastWakeMs:0,wakes:0,deeps:0,wakeId:0,
+    lost:false,lastBlack:false,wf:[],blackDrawn:false,stopped:0,deepMs:DEEP_MS,log:[],firstFrameAt:0,wakeAt:0,restoreMs:0};
+  const B=document.body,H=document.documentElement;let deepT=0,doneT=0,relT=0,lc=null,evAt=0;
+  function cls(){B.classList.toggle('nb-asleep',D.state!=='awake');B.classList.toggle('nb-dark',D.state==='dark'||D.state==='deep');
+    B.classList.toggle('nb-deep',D.state==='deep');}
+  function set(s){D.state=s;D.since=Date.now();cls();D.log.push([Date.now(),s]);if(D.log.length>60)D.log.shift();}
+  function ext(){if(lc)return lc;try{lc=rndr.getContext().getExtension('WEBGL_lose_context');}catch(e){lc=null;}return lc;}
+  D.dark=function(){
+    if(D.state==='dark'||D.state==='deep')return;
+    B.classList.remove('nb-cover');
+    clearTimeout(relT);
+    set('dark');D.blackDrawn=false;D.lastBlack=false;
+    B.classList.remove('nb-waking','nb-hudin');
+    if(window.NETSCENE&&NETSCENE.darkEnter)try{NETSCENE.darkEnter();}catch(e){}
+    RENDER_ACTIVE=false;SLEEP_STOP_AT=performance.now()+FADE_MS+50;wakeRender();
+    clearTimeout(doneT);doneT=setTimeout(()=>{if(D.state!=='dark')return;H.classList.add('nb-darkbg');B.classList.add('nb-darkdone');},FADE_MS+150);
+    clearTimeout(deepT);deepT=setTimeout(D.deep,DEEP_MS);};
+  D.deep=function(){
+    if(D.state!=='dark'||doomActive())return;
+    if(_animRunning){deepT=setTimeout(D.deep,1000);return;}       // the fade has not finished drawing yet
+    const x=ext();if(!x)return;                                     // no extension: dark is as far as it goes
+    NB_PERF.reset(true);if(NB_PIXELS)NB_PIXELS.reset();
+    const was=D.lost;D.lost=true;set('deep');D.deeps++;
+    if(!was&&!rndr.getContext().isContextLost())try{x.loseContext();}catch(e){}};
+  D.wake=function(){
+    if(D.state==='awake'||D.state==='waking')return;
+    const from=D.state;evAt=performance.now();
+    clearTimeout(deepT);clearTimeout(doneT);
+    D.wakeId++;D.wakes++;D.wakeAt=evAt;D.firstFrameAt=0;D.litAt=0;D.perfAt=0;D.wakeFrom=from;D.wf=[];
+    set('waking');
+    /* the HUD stays at 0 until the reveal's last 0.6 s (netscene calls NB_DARK.hudIn) */
+    B.classList.add('nb-waking');B.classList.remove('nb-hudin','nb-darkdone');
+    if(window.NETSCENE&&NETSCENE.wakeBegin)try{NETSCENE.wakeBegin({from:from,wakeId:D.wakeId});}catch(e){}
+    if(window.NB_HUD_REFRESH)try{NB_HUD_REFRESH();}catch(e){}
+    RENDER_ACTIVE=true;
+    if(D.lost){
+      const x=ext();if(!x){location.reload();return;}
+      B.classList.add('nb-cover');
+      D.restoreAt=performance.now();
+      relT=setTimeout(()=>{if(D.state==='waking'&&!D.firstFrameAt){D.log.push([Date.now(),'reload']);try{sessionStorage.setItem('nbDarkReload',String(Date.now()));}catch(e){}location.reload();}},RELOAD_MS);
+      try{x.restoreContext();}catch(e){location.reload();}
+      return;}                                                     // onRestored() starts the loop
+    D.blackDrawn=false;wakeRender();};
+  /* three's own listener (registered first, at renderer creation) has re-initialised its state by
+     the time this runs; what it cannot know about is rebuilt here, then the loop starts. */
+  function onRestored(){
+    D.lost=false;D.restores++;D.restoreMs=Math.round(performance.now()-(D.restoreAt||performance.now()));
+    NB_PERF.reset(false);if(NB_PIXELS)NB_PIXELS.reset();
+    if(window.NB_GALAXY&&NB_GALAXY.restore)try{NB_GALAXY.restore(rndr);}catch(e){console.warn('galaxy rebake failed',e&&e.message);}
+    (window.NB_RESTORE_HOOKS||[]).forEach(f=>{try{f(rndr);}catch(e){console.warn('restore hook failed',e&&e.message);}});
+    if(D.state==='waking'){D.blackDrawn=false;wakeRender();}}
+  rndr.domElement.addEventListener('webglcontextrestored',onRestored,false);
+  rndr.domElement.addEventListener('webglcontextlost',()=>{D.lost=true;if(window.NB_GLGEN)NB_GLGEN.bump();},false);
+  /* the first frame of a wake: the reveal (netscene) is on screen from here */
+  /* firstFrameAt: the first frame drawn after the wake (black on a deep wake: the restore's program
+     compile); litAt / lastWakeMs: the first frame of the show itself (the core flash), from the event */
+  D.frame=function(now){
+    if(D.state!=='waking')return;
+    if(D.wf.length<8)D.wf.push(Math.round(performance.now()-D.wakeAt));   // QA: frame times of the wake
+    if(!D.firstFrameAt){D.firstFrameAt=performance.now();clearTimeout(relT);H.classList.remove('nb-darkbg');
+      requestAnimationFrame(()=>B.classList.remove('nb-cover'));}
+    if(!D.litAt&&window.NETSCENE&&NETSCENE.wakeT0Perf>=D.wakeAt){D.litAt=performance.now();D.lastWakeMs=Math.round(D.litAt-D.wakeAt);}};
+  D.hudIn=function(){if(D.state!=='waking')return;B.classList.add('nb-hudin');B.classList.remove('nb-waking');setTimeout(()=>B.classList.remove('nb-hudin'),700);};
+  D.awake=function(){if(D.state==='waking'){set('awake');B.classList.remove('nb-waking');}};
+  return D;})();
 (function connectPresence(){
   if(typeof window.EventSource!=='function')return;
   const es=new EventSource('/api/presence/stream');
   es.onmessage=(ev)=>{try{
     const d=JSON.parse(ev.data);
-    const was=RENDER_ACTIVE;RENDER_ACTIVE=('effective' in d)?d.effective:d.active;
-    /* asleep: keep drawing through the CSS fade to the dim still (2.4 s),
-       then the loop stops as before; awake: lift the dim, resume */
-    document.body.classList.toggle('nb-asleep',!RENDER_ACTIVE);
-    if(was&&!RENDER_ACTIVE)SLEEP_STOP_AT=performance.now()+2500;
-    if(RENDER_ACTIVE)wakeRender();
+    const on=('effective' in d)?d.effective:d.active;
+    NB_DARK.presence=d;NB_DARK.presAt=performance.now();
+    if(on)NB_DARK.wake();else NB_DARK.dark();
   }catch(e){}};
 })();
 // A takeover fired at an empty room finds the loop already stopped, so the
@@ -991,7 +1111,10 @@ function wakeRender(){if(!_animRunning){_animRunning=true;const keep=clock.elaps
 // the live scene, so wake it here. 1 Hz, no GPU work while idle.
 setInterval(()=>{if(doomActive())wakeRender();},1000);
 animate();
-addEventListener('resize',()=>{cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();rndr.setSize(innerWidth,innerHeight);NB_RS.set(NB_RS.S);composer.setSize(innerWidth,innerHeight);bloom.setSize();});
+/* a resize while the context is lost waits for the restore (the target resizes would be GL calls on a dead context) */
+function nbResize(){if(NB_DARK.lost){NB_DARK.resizePending=true;return;}cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();rndr.setSize(innerWidth,innerHeight);NB_RS.set(NB_RS.S);composer.setSize(innerWidth,innerHeight);bloom.setSize();}
+addEventListener('resize',nbResize);
+(window.NB_RESTORE_HOOKS=window.NB_RESTORE_HOOKS||[]).push(()=>{if(NB_DARK.resizePending){NB_DARK.resizePending=false;setTimeout(nbResize,0);}});
 }
 
 /* ---- boot: config first, then the scene, then the modules in load order ---- */
@@ -1001,20 +1124,21 @@ window.loadConfig().then(function(C){
   window.loadScripts([
     '/static/motion.js?v=3',
     '/static/universe_layout.js?v=4',
-    '/static/bodies3d.js?v=7',
-    '/static/netscene.js?v=5',
-    '/static/netscene_flows.js?v=3',
-    '/static/netscene_exo.js?v=4',
-    '/static/galaxy_bake.js?v=3',
+    '/static/bodies3d.js?v=8',
+    '/static/netscene.js?v=6',
+    '/static/netscene_flows.js?v=4',
+    '/static/netscene_exo.js?v=5',
+    '/static/galaxy_bake.js?v=4',
     '/static/netscene_universe.js?v=5',
     '/static/netscene_traffic.js?v=4',
-    '/static/galaxy.js?v=4',
-    '/static/lightsync.js?v=17',
-    '/static/cinema.js?v=5',
+    '/static/moments_fx.js?v=1',
+    '/static/galaxy.js?v=5',
+    '/static/lightsync.js?v=18',
+    '/static/cinema.js?v=6',
     '/static/doom.js?v=3',
-    '/static/hero.js?v=5',
-    '/static/hero_viz.js?v=1',
-    '/static/showtime.js?v=9'
+    '/static/hero.js?v=6',
+    '/static/hero_viz.js?v=2',
+    '/static/showtime.js?v=10'
   ]);
 });
 </script>

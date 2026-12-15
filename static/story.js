@@ -12,7 +12,15 @@
      - one line: <= 48 characters AND <= 560 px as really rendered (the glyphs are
        measured; 48 characters of 26 px Inter can be ~660 px wide)
      - no question, no slogan, no address; nothing when no fact was measured
-   window.NB_SAFE.story = {x, y, w, h} (CSS px) while a line is up, else null. */
+   window.NB_SAFE.story = {x, y, w, h} (CSS px) while a line is up, else null.
+
+   v3: a MOMENT takes the line for its bar. The wall announces a moment
+   when it starts on screen (window 'nb:moment' {detail: {m, t0, dur}}, or NB_STORY.moment(m, {dur})); its
+   server-made text (moments.py: <= 48 chars, already checked) shows for `dur` (one bar by default), then the
+   stop's own line comes back. A replay moment (m.replay, at wake) is prefixed with its age:
+   "12 min ago · 2 IPs banned from FI", falling back to the moment's short form, then to a plain kind word,
+   so the whole line still fits the rule. Tier 3 sparks have no text. Nothing shows while the room is dark
+   (NB_DARK dark|deep); the waking reveal is not dark. */
 (function () {
   'use strict';
   if (window.NB_STORY) return;
@@ -23,7 +31,14 @@
       BITS = /\d\s*[kMG]?b\/s/;        // a bit rate ("85.1 Mb/s", "797 kb/s")
 
   var S = { el: null, m: null, front: 0, text: '', arr: -1, key: '', pool: '', list: [], swapped: true, wait: true,
-            cur: {}, recent: [], changes: 0, log: [], clr: 0 };
+            cur: {}, recent: [], changes: 0, log: [], clr: 0, mo: null, base: '', moments: 0 };
+
+  /* the room is dark: NB_DARK says so; an older page only has body.nb-asleep */
+  function dark() {
+    var D = window.NB_DARK, b = document.body;
+    if (D && D.state) return D.state === 'dark' || D.state === 'deep';
+    return !!b && (b.classList.contains('nb-dark') || b.classList.contains('nb-deep') || b.classList.contains('nb-asleep'));
+  }
 
   function css() {
     if (document.getElementById('story-css')) return;
@@ -37,7 +52,7 @@
       '  ' + f + 'color:#f1f4f8;text-align:center;transition:opacity .45s ease;',
       '  text-shadow:0 0 2px rgba(2,4,8,.95),0 0 6px rgba(2,4,8,.9),0 0 14px rgba(2,4,8,.7),0 0 26px rgba(2,4,8,.45)}',
       'body.hero #story{display:grid}',
-      'body.nb-asleep #story{opacity:0}',
+      '#story.off,body.nb-dark #story,body.nb-deep #story{opacity:0}',
       '#story span{grid-area:1/1;opacity:0;transition:opacity ' + FADE + 'ms ease}',
       '#story span.on{opacity:1}',
       '#story-m{position:fixed;left:-9999px;top:0;visibility:hidden;pointer-events:none;' + f + '}'
@@ -179,12 +194,51 @@
     show(c ? c.text : '');
   }
 
+  /* ---- moments ---- */
+  var KIND_WORD = { alert: 'New problem', warn: 'New warning', ban: 'New ban', visitor: 'New visitor', backup: 'Backup finished',
+                    recover: 'Recovered', spike: 'Traffic spike', device: 'New device', storm: 'Many new events' };
+  function agoText(sec) {
+    var m = Math.max(1, Math.round(sec / 60));
+    return m < 60 ? m + ' min ago' : Math.round(m / 60) + ' h ago';
+  }
+  function momentLine(m) {
+    if (!m || typeof m.text !== 'string' || !m.text) return '';
+    if (!m.replay) return fits(m.text) ? m.text : (typeof m.short === 'string' && fits(m.short) ? m.short : '');
+    var age = (+m.t > 1e9) ? Date.now() / 1000 - (+m.t) : (+m.age_s || 0);
+    var pre = agoText(age) + ' \u00b7 ', c = [pre + m.text, pre + (m.short || ''), pre + (KIND_WORD[m.kind] || '')];
+    for (var i = 0; i < c.length; i++) if (c[i].length > pre.length && fits(c[i])) return c[i];
+    return '';
+  }
+  /* show a moment's line for its bar; the stop's line comes back after */
+  function moment(m, opts) {
+    if (!S.el || !m || +m.tier === 3 || dark()) return false;
+    var t = momentLine(m);
+    if (!t) return false;
+    var NS = window.NETSCENE, bar = 240 / ((NS && NS.bpm) || 150), dur = Math.max(0.4, Math.min(10, +(opts && opts.dur) || bar));
+    if (!S.mo) S.base = S.text;
+    S.mo = { id: m.id, until: Date.now() + dur * 1000, text: t };
+    S.moments++;
+    show(t);
+    return true;
+  }
+  window.addEventListener('nb:moment', function (ev) {
+    var d = (ev && ev.detail) || {};
+    try { moment(d.m || d, { dur: d.dur }); } catch (e) { }
+  });
+
   /* Called by lightsync in the pass that counts the arrival beat (so the new line rides
      in the arrival's own post) and by the timer below. Returns the line that is up. */
   function tick() {
     var NS = window.NETSCENE, TR = NS && NS.tour, b = document.body;
     if (!S.el) return '';
-    if (!TR || !TR.stops || !TR.stops.length || TR.manual || !b.classList.contains('hero') || b.classList.contains('nb-asleep') ||
+    var isDark = dark();
+    S.el.classList.toggle('off', isDark);
+    if (S.mo) {                                              // a moment holds the line for its bar
+      if (!isDark && Date.now() < S.mo.until) return S.text;
+      S.mo = null;
+      if (!isDark) show(S.base || '');
+    }
+    if (!TR || !TR.stops || !TR.stops.length || TR.manual || !b.classList.contains('hero') || isDark ||
         (b.dataset.doom && b.dataset.doom.indexOf('phase=off') !== 0)) {
       var off = show('');
       S.arr = -1; S.key = ''; S.list = []; S.wait = true;      // has(): nothing is promised while the layer is off
@@ -204,11 +258,16 @@
 
   function boot() {
     build();
-    setInterval(tick, 100);
+    /* 10 Hz while the room is lit; while it is dark the line is already empty, so 1 Hz is plenty */
+    (function loop() {
+      var d = false;
+      try { d = dark(); tick(); } catch (e) { }
+      setTimeout(loop, d ? 1000 : 100);
+    })();
     window.addEventListener('resize', safe);
   }
 
-  window.NB_STORY = { v: 2, tick: tick, state: S, fits: fits, has: has,
+  window.NB_STORY = { v: 3, tick: tick, state: S, fits: fits, has: has, moment: moment, line: momentLine,
                       get text() { return S.text; } };
   if (document.body) boot(); else document.addEventListener('DOMContentLoaded', boot);
 })();

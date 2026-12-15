@@ -873,6 +873,28 @@
     apply(H.mode === 'hero' ? 'full' : 'hero', true);
   }
 
+  /* ---------------- dark ----------------
+     While the room is dark (NB_DARK dark|deep, body.nb-dark / nb-deep) every HUD timer here skips its work:
+     no clock, no panel, no fetch, so the black screen gets 0 visual updates and the page idles. On the way
+     out of dark everything refreshes at once, so the HUD fades in with current numbers. */
+  function nbDark() {
+    var D = window.NB_DARK, b = document.body;
+    if (D && D.state) return D.state === 'dark' || D.state === 'deep';
+    return !!b && (b.classList.contains('nb-dark') || b.classList.contains('nb-deep'));
+  }
+  function lit(fn) { return function () { if (!nbDark()) fn(); }; }
+  var wakeHooks = [];
+  function onWake(fn) { wakeHooks.push(fn); }
+  (function watchDark() {
+    var was = nbDark();
+    setInterval(function () {
+      var d = nbDark();
+      if (was && !d) wakeHooks.forEach(function (f) { try { f(); } catch (e) { } });
+      was = d;
+    }, 250);
+  })();
+  window.NB_HUD_DARK = nbDark;
+
   /* ---------------- boot ---------------- */
 
   mount();
@@ -880,16 +902,19 @@
   try { saved = localStorage.getItem(KEY) || 'hero'; } catch (e) {}
   apply(saved, false);
   document.addEventListener('keydown', keys);
-  setInterval(mirror, MIRROR_MS);
+  setInterval(lit(mirror), MIRROR_MS);
   mirror();
-  setInterval(function () { if (AUD.newAt) { try { audRender(true); } catch (e) {} } }, 5000);
+  setInterval(lit(function () { if (AUD.newAt) { try { audRender(true); } catch (e) {} } }), 5000);
   /* operations pages turn every 10 s; the legend follows the tour; GPU telemetry
      for the compute page (2 small requests a minute) */
-  setInterval(function () { try { opsRender(); stack(); } catch (e) {} }, 1000);
-  setInterval(function () { try { keyTick(); } catch (e) {} }, 250);
+  setInterval(lit(function () { try { opsRender(); stack(); } catch (e) {} }), 1000);
+  setInterval(lit(function () { try { keyTick(); } catch (e) {} }), 250);
+  onWake(function () { mirror(); opsRender(); stack(); fetchGpu();
+    if (window.NB_ALL && window.renderNewPanels) { try { window.renderNewPanels(window.NB_ALL); } catch (e) {} } });
   /* alert mode (showtime.js): its banner speaks the shared problem vocabulary,
      the worst real problem as "<host> · <problem>" (+N more) */
   setInterval(function () {
+    if (nbDark()) return;
     try {
       if (!document.body.classList.contains('st-alert')) return;
       var w = document.querySelector('#st-alert .why'); if (!w) return;
@@ -906,6 +931,7 @@
      to that stop STARTS, so the layout has settled before the camera lands. */
   var TRV = { on: false, min: false, bpm: 0 };
   setInterval(function () {
+    if (nbDark()) return;
     try {
       var NS = window.NETSCENE, TR = NS && NS.tour, on = false, min = false;
       if (TR && TR.stops && TR.stops.length && !TR.manual) {
@@ -918,12 +944,12 @@
       if (min !== TRV.min) { TRV.min = window.NB_HUD.min = min; document.body.classList.toggle('nb-min', min); }
     } catch (e) {}
   }, 50);
-  fetchGpu(); setInterval(fetchGpu, 15000);
+  fetchGpu(); setInterval(lit(fetchGpu), 15000);
   /* the story line is its own file, loaded from here so index.html stays as it is */
   (function story() {
     if (window.NB_STORY || document.getElementById('story-js')) return;
     var s = document.createElement('script');
-    s.id = 'story-js'; s.async = true; s.src = '/static/story.js?v=2';
+    s.id = 'story-js'; s.async = true; s.src = '/static/story.js?v=4';
     document.head.appendChild(s);
   })();
   /* the wall's grade belongs to cinema.js: lock it once, when that build has the switch */
@@ -950,6 +976,7 @@
     var prev = window.renderNewPanels;
     if (typeof prev !== 'function') { setTimeout(wrap, 300); return; }
     window.renderNewPanels = function (d) {
+      if (nbDark()) return;            // the page's own /api/all poll must not repaint a dark HUD
       if (H.privacy) { try { redact(d, 0); } catch (e) {} }
       try { prev(d); } finally { try { vitals(d); } catch (e) {} try { audience(d); } catch (e) {} }
     };

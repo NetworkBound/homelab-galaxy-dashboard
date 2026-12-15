@@ -785,24 +785,87 @@
     if (nf2.length) nfiles = nf2;
     var NEB_V2 = 0.5;
     var by = {};                                     // file -> instances
-    function put(file, P, q, size, b) { (by[file] = by[file] || []).push({ p: P, q: q, size: size, cell: 0, b: b }); }
-    var gi = 0, ci = 0, ni = 0;
+    function put(file, P, q, size, b, c) { (by[file] = by[file] || []).push({ p: P, q: q, size: size, cell: 0, b: b, c: c }); }
+    var ni = 0;
+    /* A deep field, not a pattern: the plates used to be dealt round-robin at 70-210 px,
+       all face-on to the camera, so the frame read as the same stamp repeated. Now: a few showpieces,
+       some mid-sized, most small, and a power-law crowd of tiny ones; each one inclined, rolled and
+       sometimes mirrored (no plate shows twice at the same size and attitude); small and dim where
+       text or the estate sits. Fewer lit pixels than before (about a third of the old quad area) */
+    var disc = {};                                   // plate -> a disc (spiral, irregular, pair) that can take any inclination
+    (GA.man.bg && Array.isArray(GA.man.bg.v2) ? GA.man.bg.v2 : []).forEach(function (e) { var f = v2File(e); if (f) disc[f] = /spiral|irregular|pair/.test(e.kind || 'spiral') ? 1 : 0; });
+    function deck(list) {                            // every plate once before any repeats
+      var d = [];
+      return function () {
+        if (!d.length) { d = list.slice(); for (var i = d.length - 1; i > 0; i--) { var j = (rnd() * (i + 1)) | 0, t = d[i]; d[i] = d[j]; d[j] = t; } }
+        return d.pop();
+      };
+    }
+    var showp = gfiles.filter(function (f) { return disc[f] !== 0; });
+    var nextShow = deck(showp.length ? showp : gfiles), nextGal = deck(gfiles);
+    /* the red ringed "embedded" cluster plate stays out of the field: it read as a UI mark, and red is a status colour */
+    var cplain = cfiles.filter(function (f) { return !/embedded/.test(f); });
+    var nextClu = deck(cplain.length ? cplain : cfiles);
+    function attitude(dir, cosI) {
+      var n = dir.clone().negate(), q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
+      if (cosI < 0.995) {
+        var ax = new THREE.Vector3(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).cross(n);
+        if (ax.lengthSq() > 1e-6) q.premultiply(new THREE.Quaternion().setFromAxisAngle(ax.normalize(), Math.acos(cosI)));
+      }
+      q.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), rnd() * 6.283));
+      if (rnd() < 0.5) q.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI));   // mirrored (the batch is double-sided)
+      return q;
+    }
+    /* the further ones a little redder, the odd one bluer: a tint, never a colour */
+    function tint(far) { var w = rnd() * 2 - 1 + far * 0.5; return w > 0 ? [1, 1 - 0.10 * w, 1 - 0.22 * w] : [1 + 0.12 * w, 1 + 0.05 * w, 1]; }
+    /* where the wall's text sits (frame units, y up): the two header groups and the caption on every
+       wide shot, the side panels on the overviews. A galaxy there stays small and dim */
+    var TZ = [[-0.90, -0.33, 0.78, 0.92], [0.36, 0.90, 0.78, 0.92], [-0.30, 0.30, -0.90, -0.54]];
+    var TZ_OV = [[-0.90, -0.58, -0.48, 0.40], [0.58, 0.90, -0.14, 0.44]];
+    function inText(fr, x, y, m) {
+      var zs = fr.ov ? TZ.concat(TZ_OV) : TZ;
+      for (var i = 0; i < zs.length; i++) if (x > zs[i][0] - m && x < zs[i][1] + m && y > zs[i][2] - m * 1.78 && y < zs[i][3] + m * 1.78) return true;
+      return false;
+    }
+    /* the overview's estate fills the middle of its frame: nothing behind or beside it may pass for one of its galaxies */
+    function nearEstate(fr, x, y) { if (!fr.ov) return false; var ex = (x - 0.03) / 0.75, ey = (y - 0.10) / 0.88; return ex * ex + ey * ey < 1; }
+    function one(F, file, x, y, px, b, cosI, far) {
+      var dir = rayOf(F, x, y), D = 6500 + rnd() * 2500, P = F.cam.clone().addScaledVector(dir, D);
+      put(file, P, attitude(dir, cosI), px * D / F.pxU * 0.5, b, tint(far));
+    }
     function place(fr) {
-      var F = fr.F;
+      var F = fr.F, quiet = [], open = [];
       fr.gal.forEach(function (sp, k) {
-        var dir = rayOf(F, sp[0] + (rnd() - 0.5) * 0.10, sp[1] + (rnd() - 0.5) * 0.08);
-        var D = 6500 + rnd() * 2500, P = F.cam.clone().addScaledVector(dir, D);
-        var q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), dir.clone().negate());
-        q.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), rnd() * 6.28));
-        var cluster = cfiles.length && (k % 5 === 3);
-        var file = cluster ? cfiles[ci++ % cfiles.length] : gfiles[gi++ % gfiles.length];
-        if (!file) return;
-        /* galaxies at 1/4-1/2 of a system galaxy, 0.3-0.6; clusters a little smaller, 0.5-0.9 */
-        var px = Math.min(fr.cap || 170, sp[2]) * (fr.k || 1) * (cluster ? 0.75 : 1) * (0.8 + rnd() * 0.4);
-        var b = cluster ? 0.5 + 0.35 * rnd() : 0.32 + 0.26 * rnd();
-        if (Math.abs(sp[0]) < 0.45 && sp[1] < -0.6) b *= 0.7;          // behind the caption: quieter
-        put(file, P, q, px * D / F.pxU * 0.5, b);
+        var x = sp[0] + (rnd() - 0.5) * 0.10, y = sp[1] + (rnd() - 0.5) * 0.08;
+        (inText(fr, x, y, 0.06) || nearEstate(fr, x, y) ? quiet : open).push([x, y, sp[2], k]);
       });
+      open.sort(function (a, b) { return b[2] - a[2]; });
+      open.forEach(function (o, r) {
+        var u = r / Math.max(1, open.length - 1), cluster = cplain.length && (o[3] % 12 === 7) && u > 0.2;
+        if (cluster) { one(F, nextClu(), o[0], o[1], 46 + rnd() * 40, 0.34 + 0.16 * rnd(), 1, 0.3); return; }
+        if (u < 0.14) {                              // the showpieces: one or two a frame, each a different plate
+          one(F, nextShow(), o[0], o[1], Math.min(fr.cap || 200, 135 + rnd() * 70) * (fr.k || 1), 0.40 + 0.14 * rnd(), 0.45 + 0.55 * rnd(), 0);
+        } else if (u < 0.55) {
+          var f1 = nextGal();
+          one(F, f1, o[0], o[1], (64 + rnd() * 56) * (fr.k || 1), 0.30 + 0.16 * rnd(), disc[f1] === 0 ? 0.75 + 0.25 * rnd() : 0.28 + 0.72 * rnd(), 0.3);
+        } else {
+          var f2 = nextGal();
+          one(F, f2, o[0], o[1], 30 + rnd() * 28, 0.26 + 0.18 * rnd(), disc[f2] === 0 ? 0.75 + 0.25 * rnd() : 0.25 + 0.75 * rnd(), 0.6);
+        }
+      });
+      quiet.forEach(function (o) {
+        var f3 = nextGal();
+        one(F, f3, o[0], o[1], 22 + rnd() * 20, 0.20 + 0.10 * rnd(), disc[f3] === 0 ? 0.75 + 0.25 * rnd() : 0.25 + 0.75 * rnd(), 0.8);
+      });
+      /* the crowd: many faint small ones over the whole frame (sizes fall off as a power law),
+         none on the text, thinned to a third across the estate */
+      for (var t = 0, n = fr.tiny || 0; t < n; t++) {
+        var tx = (rnd() * 2 - 1) * 1.04, ty = (rnd() * 2 - 1) * 1.04, tp = 13 * Math.pow(3.4, Math.pow(rnd(), 2.6)), tb = 0.30 + 0.24 * rnd();
+        if (inText(fr, tx, ty, 0.02)) continue;
+        if (nearEstate(fr, tx, ty) && rnd() < 0.66) continue;
+        var f4 = nextGal();
+        one(F, f4, tx, ty, tp, tb, disc[f4] === 0 ? 0.75 + 0.25 * rnd() : 0.22 + 0.78 * rnd(), 1);
+      }
       fr.neb.forEach(function (sp) {
         if (!nfiles.length) return;
         var dir = rayOf(F, sp[0], sp[1]), D = 7600 + rnd() * 800, P = F.cam.clone().addScaledVector(dir, D);
@@ -817,13 +880,13 @@
       });
     }
     frames.forEach(function (fr) { if (!fr.late) place(fr); });
-    /* a sprinkle of small galaxies elsewhere below the horizon, for every other camera */
-    for (var j = 0; j < 20 && gfiles.length; j++) {
+    /* a sprinkle elsewhere below the horizon, for every other camera: mostly small, the odd larger one */
+    for (var j = 0; j < 64 && gfiles.length; j++) {
       var ph = -0.12 - rnd() * 1.3, yw = rnd() * 6.283, dir2 = new THREE.Vector3(Math.cos(ph) * Math.sin(yw), Math.sin(ph), Math.cos(ph) * Math.cos(yw));
-      var D2 = 7000 + rnd() * 2500;
-      var q2 = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), dir2.clone().negate());
-      q2.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), rnd() * 6.28));
-      put(gfiles[j % gfiles.length], dir2.clone().multiplyScalar(D2), q2, (50 + rnd() * 90) * D2 / (innerHeight / (2 * Math.tan(29 * Math.PI / 180))) * 0.5, 0.28 + 0.25 * rnd());
+      var D2 = 7000 + rnd() * 2500, big = j % 9 === 4, f5 = big ? nextShow() : nextGal();
+      var px2 = big ? 80 + rnd() * 70 : 14 * Math.pow(4, Math.pow(rnd(), 2.0));
+      put(f5, dir2.clone().multiplyScalar(D2), attitude(dir2, disc[f5] === 0 ? 0.75 + 0.25 * rnd() : 0.25 + 0.75 * rnd()),
+          px2 * D2 / (innerHeight / (2 * Math.tan(29 * Math.PI / 180))) * 0.5, big ? 0.32 + 0.16 * rnd() : 0.26 + 0.22 * rnd(), tint(big ? 0.2 : 0.9));
     }
     /* the late frames draw after everything above, so adding one never moves what an earlier frame placed */
     frames.forEach(function (fr) { if (fr.late) place(fr); });
@@ -880,7 +943,8 @@
       IP[k * 3] = it.p.x; IP[k * 3 + 1] = it.p.y; IP[k * 3 + 2] = it.p.z;
       IQ[k * 4] = it.q.x; IQ[k * 4 + 1] = it.q.y; IQ[k * 4 + 2] = it.q.z; IQ[k * 4 + 3] = it.q.w;
       IS[k * 3] = it.size; IS[k * 3 + 1] = it.cell % cols; IS[k * 3 + 2] = Math.floor(it.cell / cols);
-      IC[k * 3] = it.b; IC[k * 3 + 1] = it.b; IC[k * 3 + 2] = it.b;
+      var tc = it.c || [1, 1, 1];
+      IC[k * 3] = it.b * tc[0]; IC[k * 3 + 1] = it.b * tc[1]; IC[k * 3 + 2] = it.b * tc[2];
     });
     g.setAttribute('iPos', new THREE.InstancedBufferAttribute(IP, 3));
     g.setAttribute('iQ', new THREE.InstancedBufferAttribute(IQ, 4));
@@ -923,7 +987,7 @@
       catch (e) { return; }
     }
     /* the wide shots: the overview (netscene's fit) and the Internet edge stop */
-    var frames = [{ F: shotFrame(new THREE.Vector3().fromArray(fit.c), fit.el, fit.az, fit.d * 1.03),
+    var frames = [{ F: shotFrame(new THREE.Vector3().fromArray(fit.c), fit.el, fit.az, fit.d * 1.03), ov: 1, tiny: 84,
       gal: [[-0.62, 0.80, 210], [-0.20, 0.90, 120], [0.18, 0.86, 140], [0.50, 0.80, 175], [0.92, 0.62, 150], [-0.95, 0.60, 160],
             [-0.70, -0.92, 190], [-0.30, -0.95, 120], [0.32, -0.93, 135], [0.72, -0.90, 185], [0.96, -0.55, 150], [-0.97, -0.50, 140],
             [-0.42, 0.55, 80], [0.70, 0.40, 90], [-0.75, -0.20, 70], [0.88, 0.05, 85], [0.10, -0.75, 70], [-0.05, 0.72, 75],
@@ -934,7 +998,7 @@
        the overview re-frames wider; fillers on the edges of that wider frame keep its
        corners full too (off-screen, so free, until the estate grows) */
     var gc = new THREE.Vector3().fromArray(fit.c).add(new THREE.Vector3(0.10 * fit.d, 0, -0.03 * fit.d));
-    frames.push({ F: shotFrame(gc, Math.min(1.25, fit.el + 0.10), fit.az, fit.d * 1.3), k: 1.0,
+    frames.push({ F: shotFrame(gc, Math.min(1.25, fit.el + 0.10), fit.az, fit.d * 1.3), k: 1.0, tiny: 18,
       gal: [[-0.92, 0.86, 170], [-0.30, 0.94, 140], [0.35, 0.92, 150], [0.92, 0.84, 170], [-0.96, 0.10, 150], [0.96, 0.05, 160],
             [-0.90, -0.88, 170], [-0.35, -0.95, 130], [0.30, -0.95, 140], [0.88, -0.90, 180], [0.62, -0.80, 120], [0.50, -0.62, 120]],
       neb: [[0.80, -0.78, 420, 3], [-0.80, 0.80, 400, 2]] });
@@ -942,7 +1006,7 @@
     (NS.tour && NS.tour.stops || []).forEach(function (st) { if (st.key === 'wan' && st.c) wst = st; });
     /* the Internet edge looks out past the estate toward the horizon: its upper half and
        the band under the Internet star are the voids (bigger, brighter fill than the overview) */
-    if (wst) frames.push({ F: shotFrame(wst.c, wst.el || 0.46, wst.az || -0.5, (wst.dist || 900) * 1.02), k: 1.35, nk: 1.3, cap: 220,
+    if (wst) frames.push({ F: shotFrame(wst.c, wst.el || 0.46, wst.az || -0.5, (wst.dist || 900) * 1.02), k: 1.35, nk: 1.3, cap: 220, tiny: 40,
       gal: [[-0.78, 0.74, 200], [-0.40, 0.86, 150], [0.02, 0.90, 130], [-0.95, 0.22, 150], [-0.55, 0.38, 110], [-0.86, -0.86, 160],
             [-0.30, -0.92, 120], [0.35, 0.80, 110], [-0.50, -0.80, 150], [-0.12, -0.94, 120], [0.30, 0.93, 140], [-0.95, 0.62, 160],
             [0.66, 0.93, 120], [-0.20, 0.62, 90], [-0.10, 0.55, 150], [0.18, 0.70, 170], [-0.62, 0.92, 140]],
@@ -963,7 +1027,7 @@
                         neb: [[0.62, -0.55, 380, 2]] } };
     (NS.tour && NS.tour.stops || []).forEach(function (st) {
       var lf = LATE[st.key];
-      if (lf && st.c && st.dist) frames.push({ F: shotFrame(st.c, st.el || 0.46, st.az || 0, st.dist * 1.02), late: 1, gal: lf.gal, neb: lf.neb });
+      if (lf && st.c && st.dist) frames.push({ F: shotFrame(st.c, st.el || 0.46, st.az || 0, st.dist * 1.02), late: 1, tiny: 30, gal: lf.gal, neb: lf.neb });
     });
     if (assets) { assetField(frames, rnd); return; }      // the asset set carries its own clusters
     var ginst = [], ninst = [];
@@ -1074,7 +1138,9 @@
       if (cmr) GA.sky.position.copy(cmr.position);
       /* the owner's exposure: 0.30-0.35 at close-ups, 0.40-0.45 at the wide shots
          (the overviews and the Internet edge); eased with the camera's moves */
-      var wide = /^(over|wan)/.test(FOC.key || 'over') ? 1 : 0;
+      /* the Internet and Security holds are wide shots too (the whole estate edge-on behind a
+         small star) and were the darkest frames of the tour at the close-up exposure */
+      var wide = /^(over|wan)/.test(FOC.key || 'over') ? 1 : /^asp:(internet|security)$/.test(FOC.key) ? 1.4 : 0;   // 0.41, 0.45, 0.31
       GA.tintW = (GA.tintW == null ? wide : GA.tintW) + (wide - (GA.tintW == null ? wide : GA.tintW)) * (1 - Math.exp(-dt / 0.8));
       GA.sky.material.uniforms.uTint.value = (0.31 + 0.10 * GA.tintW) * (GA.skyK || 1);
     } else if (G.skyTex && window.scene.background !== G.skyTex) window.scene.background = G.skyTex;

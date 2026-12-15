@@ -1430,6 +1430,8 @@
         var sps = new THREE.Sprite(sms); sps.scale.setScalar(ssz()); sps.renderOrder = 4; sps.userData.sizeFor = ssz;
         sps.userData.b3dCorona = sk; sps.userData.glowKind = 'spikes'; sps.raycast = function () { };
         m.add(sps); m.userData.corona2 = sps;
+        LIVE.hubs.push(m); if (LIVE.tex) coreLiveOn(m);
+        mat.addEventListener('dispose', function () { var k = LIVE.hubs.indexOf(m); if (k >= 0) LIVE.hubs.splice(k, 1); });
         return m;
       }
       if (info.glow) {
@@ -1481,6 +1483,60 @@
       if (!u || !u.uHubLit) return;
       u.uHubLit.value.set(xyz ? +xyz[0] : 0, xyz ? +xyz[1] : 0, xyz ? +xyz[2] : 0, code || 0);
     };
+    /* ---- opt-in: living cores -----------------------------------------------------
+       B.coreLive({ tex, cols, rows, frames, fps, disc, gain }) - every photo-look STAR hub (host
+       cores, the gateway, switches, the Internet) stops drawing its flat-shaded sphere and shows the
+       fx.corelive photosphere loop instead (limb darkening + granulation, 12 fps), a camera-facing
+       quad sized so the flipbook's disc (radius `disc` of the half cell, 0.62) matches the sphere's
+       radius, under the existing corona / spikes. It reads the sphere's exposure level (uLvl, the
+       wall's hubExpose), brightness and status desaturation every frame, so a resolved disc is exposed
+       like the photographed sun it replaces. Without the call (the TV today) nothing changes.
+       B.coreLive(null) puts the spheres back. */
+    var LIVE = { hubs: [], tex: null, o: null, geo: null };
+    var LIVE_VS = ['uniform float uSize; varying vec2 vUv;',
+      'void main(){ vUv = uv; vec4 mv = modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0);',
+      '  float sc = length(modelMatrix[0].xyz); mv.xy += position.xy * uSize * sc; gl_Position = projectionMatrix * mv; }'].join('\n');
+    var LIVE_FS = ['uniform sampler2D uMap; uniform vec2 uGrid; uniform float uFrame, uK, uLvl, uBright, uDesat; uniform vec3 uTint; varying vec2 vUv;',
+      'void main(){ float col = mod(uFrame, uGrid.x), row = floor(uFrame / uGrid.x);',
+      '  vec4 s = texture2D(uMap, vec2((col + vUv.x) / uGrid.x, 1.0 - (row + 1.0 - vUv.y) / uGrid.y));',
+      '  vec3 c = s.rgb * s.a * uTint; float l = dot(c, vec3(0.2126, 0.7152, 0.0722));',
+      '  c = mix(c, vec3(l), uDesat * 0.8) * uK * uLvl * (0.35 + 0.65 * min(1.0, uBright));',
+      '  gl_FragColor = vec4(c, 1.0); }'].join('\n');
+    function coreLiveOn(m) {
+      if (m.userData.coreLive || !LIVE.tex) return;
+      var o = LIVE.o;
+      if (!LIVE.geo) { LIVE.geo = new THREE.PlaneGeometry(1, 1); LIVE.geo.userData.shared = true; }
+      var cm = new THREE.ShaderMaterial({
+        uniforms: { uMap: { value: LIVE.tex }, uGrid: { value: new THREE.Vector2(o.cols || 6, o.rows || 4) }, uFrame: { value: 0 },
+                    uK: { value: o.gain || 1 }, uLvl: { value: 1 }, uBright: { value: 1 }, uDesat: { value: 0 },
+                    uTint: { value: new THREE.Vector3(1, 1, 1) }, uSize: { value: 2 * 0.9 / (o.disc || 0.62) } },
+        vertexShader: LIVE_VS, fragmentShader: LIVE_FS, transparent: true, depthWrite: false, depthTest: true, fog: false,
+        blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
+        blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor });
+      var q = new THREE.Mesh(LIVE.geo, cm);
+      q.renderOrder = 0; q.frustumCulled = false; q.raycast = function () { }; q.userData.coreLive = true;
+      var ph = (m.id * 0.6180339) % 1;                    // each star its own place in the loop
+      q.onBeforeRender = function () {
+        var pu = m.material && m.material.uniforms, u = cm.uniforms;
+        if (!pu) return;
+        u.uFrame.value = Math.floor(((pu.uTime ? pu.uTime.value : 0) * (o.fps || 12)) + ph * (o.frames || 24)) % (o.frames || 24);
+        u.uLvl.value = pu.uLvl ? pu.uLvl.value : 1; u.uBright.value = pu.uBright ? pu.uBright.value : 1; u.uDesat.value = pu.uDesat ? pu.uDesat.value : 0;
+      };
+      m.add(q); m.userData.coreLive = q;
+      if (m.material) m.material.visible = false;       // the flat-shaded sphere is not drawn for a star
+    }
+    function coreLiveOff(m) {
+      var q = m.userData.coreLive; if (!q) return;
+      m.remove(q); q.material.dispose(); m.userData.coreLive = null;
+      if (m.material) m.material.visible = true;
+    }
+    B.coreLive = function (o) {
+      if (!o || !o.tex) { LIVE.tex = null; LIVE.o = null; LIVE.hubs.forEach(coreLiveOff); return 0; }
+      LIVE.tex = o.tex; LIVE.o = o;
+      LIVE.hubs.forEach(coreLiveOn);
+      return LIVE.hubs.length;
+    };
+    B.coreLiveTint = function (mesh, rgb) { var q = mesh && mesh.userData.coreLive; if (q) q.material.uniforms.uTint.value.fromArray(rgb); };
     B.releaseHubs = function () {     // the caller rebuilt its hub meshes
       S.hubMats.forEach(function (m) { m.dispose(); });
       S.hubMats = [];
@@ -1489,7 +1545,7 @@
 
     /* ---------------- Blender models (manifest.models) ---------------- */
     var loader = { pending: {} };
-    function loadJSON(url) { return fetch(url, { cache: 'no-store' }).then(function (r) { if (!r.ok) throw new Error(url + ' ' + r.status); return r.json(); }); }
+    function loadJSON(url) { return fetch(url, { cache: 'no-cache' }).then(function (r) { if (!r.ok) throw new Error(url + ' ' + r.status); return r.json(); }); }
     function validModel(d) {
       return d && d.pos && d.nrm && d.idx && d.pos.length >= 9 && d.pos.length === d.nrm.length && d.pos.length % 3 === 0;
     }

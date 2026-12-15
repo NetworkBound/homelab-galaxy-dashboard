@@ -1,4 +1,4 @@
-/* lightsync.js (v10) — publish the galaxy's on-screen colour and tour state so
+/* lightsync.js (v14) — publish the galaxy's on-screen colour and tour state so
  * smart lights (and the nexus screen) can track the REAL dashboard, 1:1 with
  * what is on the monitor.
  *
@@ -326,6 +326,67 @@
     try { var t = S.tick(); return typeof t === 'string' ? t.slice(0, 64) : ''; } catch (e) { return ''; }
   }
 
+  /* ---- v14: dark / wake phases and the moment on screen ----------------------
+     phase "dark": the room is empty and the screens are black (NB_DARK.state dark|deep, or NETSCENE.phase
+     'dark'; a page without NB_DARK: body.nb-asleep). phase "wake": the reveal is playing (NETSCENE.phase
+     'wake' / NB_DARK.state 'waking'), with t0 = the reveal start in epoch seconds.
+     moment: the wall tells this file when a moment STARTS on screen, with
+       window.dispatchEvent(new CustomEvent('nb:moment', {detail: {m: <moment>, t0: <epoch s>, dur: <s>}}))
+     and it rides in lightstate for `dur` after t0 - NEVER while the room is dark or waking (a moment that
+     arrives then is dropped here, and app.py drops it again while presence is false). Tier 3 sparks never
+     reach the lights. */
+  var MOMENT_RGB = { alert: [255, 48, 40], warn: [255, 160, 32], ok: [48, 220, 120], info: [110, 170, 255] };
+  var INBOUND = { visitor: 1, ban: 1 };
+  var curMoment = null, QA_M = { seen: 0, published: 0, dropped_dark: 0, last: null };
+  function pageState() {
+    var D = window.NB_DARK, NS = window.NETSCENE, b = document.body;
+    if (NS && (NS.phase === 'dark' || NS.phase === 'wake')) return NS.phase;
+    if (D && D.state) return (D.state === 'dark' || D.state === 'deep') ? 'dark' : (D.state === 'waking' ? 'wake' : 'awake');
+    if (b && (b.classList.contains('nb-dark') || b.classList.contains('nb-deep'))) return 'dark';
+    if (b && b.classList.contains('nb-asleep')) return 'dark';           // an older page
+    return 'awake';
+  }
+  function epochS(v) {
+    v = +v;
+    if (!isFinite(v) || v <= 0) return Date.now() / 1000;
+    if (v > 1e12) return v / 1000;                       // epoch ms
+    if (v > 1e9) return v;                               // epoch s
+    return (Date.now() - performance.now() + v) / 1000;  // performance.now() ms
+  }
+  var wakeSeen = 0;
+  function wakeT0() {
+    var NS = window.NETSCENE, D = window.NB_DARK;
+    if (NS && NS.wakeT0 != null) return Math.round(epochS(NS.wakeT0) * 1000) / 1000;
+    if (D && D.state === 'waking' && D.since) return Math.round(epochS(D.since) * 1000) / 1000;
+    if (!wakeSeen) wakeSeen = Date.now();             // first seen waking: stable for the whole reveal
+    return Math.round(wakeSeen) / 1000;
+  }
+  function onMoment(ev) {
+    var d = (ev && ev.detail) || {}, m = d.m || d;
+    if (!m || typeof m.id !== 'string' || !m.kind) return;
+    QA_M.seen++;
+    if (!TOUR || pageState() !== 'awake') { QA_M.dropped_dark++; return; }   // the room is dark: never
+    var tier = +m.tier || 0;
+    if (tier !== 1 && tier !== 2) return;
+    var NS = window.NETSCENE, bar = 240 / ((NS && NS.bpm) || 150);
+    var dur = Math.max(0.2, Math.min(10, +d.dur || +m.dur || bar));
+    curMoment = { id: m.id, kind: m.kind, tier: tier, t0: Math.round(epochS(d.t0 || m.t0) * 1000) / 1000,
+                  dur: Math.round(dur * 1000) / 1000, rgb: (MOMENT_RGB[m.color] || MOMENT_RGB.info).slice(),
+                  dir: (d.dir === -1 || d.dir === 1) ? d.dir : (INBOUND[m.kind] ? -1 : 1) };
+    /* optional for the light drivers: the system the moment is on, and its switch port when known */
+    var tg = m.target || {}, host = String(tg.sys || '').replace(/^sys:/, '');
+    if (/^[a-z0-9][a-z0-9-]{0,31}$/.test(host)) curMoment.host = host;
+    if (tg.port === (tg.port | 0) && tg.port >= 1 && tg.port <= 1024) curMoment.port = tg.port;
+    QA_M.last = curMoment.id;
+    try { pump(); } catch (e) { }                         // the moment's own post goes out now
+  }
+  window.addEventListener('nb:moment', onMoment);
+  function momentNow(state) {
+    if (!curMoment) return null;
+    if (state !== 'awake' || Date.now() / 1000 > curMoment.t0 + curMoment.dur) { curMoment = null; return null; }
+    return curMoment;
+  }
+
   function intent() {
     var o = { mode: 'tour', phase: 'hold', bri: 100,
               stop: '', stop_name: '', from: '', to: '', to_name: '',
@@ -386,6 +447,13 @@
     }
     o.beat = beat;
     o.story = (o.mode === 'tour' && !o.manual) ? storyNow() : '';   // after the beat was counted: same post as the arrival
+    /* v14: the page's dark / wake state overrides the tour phase; a moment only while awake */
+    var ps = pageState();
+    if (ps === 'dark') { o.phase = 'dark'; o.story = ''; }
+    else if (ps === 'wake') { o.phase = 'wake'; o.t0 = wakeT0(); }
+    if (ps !== 'wake') wakeSeen = 0;
+    var mo = momentNow(ps);
+    if (mo) o.moment = mo;
     // ease the room down while the camera is in transit so the arrival reads
     o.bri = (o.mode === 'doom') ? 100 : (o.phase === 'travel' ? 70 : 100);
     return o;
@@ -446,7 +514,8 @@
     } catch (e) { /* never let this break the dashboard */ }
   }
 
-  var QA_POSTS = { sent: 0, ok: 0, bad: 0, story: 0, shot: 0 };   // QA: posts ok must equal sent
+  var QA_POSTS = { sent: 0, ok: 0, bad: 0, story: 0, shot: 0, moment: 0, phases: {} };   // QA: posts ok must equal sent
+  var POST_DARK_MS = 5000;  // v14: an empty room needs a heartbeat, not 1 Hz
   function publish(s) {
     var now = Date.now();
     var it = intent();
@@ -462,6 +531,8 @@
     if (it.bpm) s.bpm = it.bpm; else delete s.bpm;   // v12: the tour's beat grid (lights pulse the kick)
     if (it.story) s.story = it.story; else delete s.story;   // v13: the wall's story line, verbatim (the TV shows the same string)
     if (it.shot) s.shot = it.shot; else delete s.shot;       // v13: wide|core|planet|stream|edge
+    if (it.phase === 'wake' && it.t0) s.t0 = it.t0; else delete s.t0;      // v14: reveal start
+    if (it.moment) s.moment = it.moment; else delete s.moment;            // v14: only while awake
     s.stops = it.stops;
     if (it.rgb) { s.rgb = it.rgb; s.hue = Math.round(rgbToHue(it.rgb[0], it.rgb[1], it.rgb[2])[0]); }
     /* /api/lightstate requires an rgb triple. At the OVERVIEW stop there is no
@@ -473,16 +544,19 @@
     // colour alone used to gate the POST, so a phase/beat/idx change could sit
     // unpublished for 5 s - long enough to miss the arrival it was meant to mark.
     // Any of these flipping bypasses the steady-state cadence below entirely.
-    var trigKey = s.stop + '|' + it.phase + '|' + it.beat + '|' + it.idx + '|' + it.to + '|' + it.manual + '|' + it.mode + '|' + (it.story || '');
+    var trigKey = s.stop + '|' + it.phase + '|' + it.beat + '|' + it.idx + '|' + it.to + '|' + it.manual + '|' + it.mode + '|' + (it.story || '') +
+                  '|' + (it.moment ? it.moment.id : '') + '|' + (it.t0 || '');
     var since = now - lastPost;
     var triggered = trigKey !== lastSent;
     if (since < POST_MIN_MS) return;                         // hard ~8/s ceiling, always
     if (!triggered) {
-      var minGap = (it.phase === 'travel') ? POST_TRAVEL_MS : POST_HOLD_MS;
+      var minGap = (it.phase === 'travel') ? POST_TRAVEL_MS : (it.phase === 'dark' ? POST_DARK_MS : POST_HOLD_MS);
       if (since < minGap) return;
     }
     lastPost = now; lastSent = trigKey;
     QA_POSTS.sent++;
+    if (s.moment) { QA_POSTS.moment++; QA_M.published++; }
+    QA_POSTS.phases[it.phase] = (QA_POSTS.phases[it.phase] || 0) + 1;
     if (s.story) QA_POSTS.story++;
     if (s.shot) QA_POSTS.shot++;
     try {
@@ -512,7 +586,12 @@
     if (base.rgb) postColor(base);       // publish() fills base.rgb from stopColor()
   }
 
+  /* v14: no pixel sampling while the room is dark (the canvas is black, the context may be released): the rAF
+     chain stops and the 400 ms timer below restarts it on wake */
+  var looping = false;
   function loop() {
+    if (pageState() === 'dark') { looping = false; return; }
+    looping = true;
     requestAnimationFrame(loop);
     lastFrameAt = Date.now();
     frame++;
@@ -535,12 +614,11 @@
      the per-stop colour survive even if rAF never comes back. Only the hue
      histogram needs a real frame. publish() keeps its own rate limits, so this
      is a floor (~2.5 Hz), never an extra load. */
-  var started = false;
-  function start() {
-    if (started) return; started = true;
-    loop();
-    setInterval(function () { try { pump(); } catch (e) { } }, 400);
-  }
+  var booted = false;
+  setInterval(function () {
+    try { pump(); } catch (e) { }
+    if (booted && !looping && pageState() !== 'dark') { try { loop(); } catch (e) { } }
+  }, 400);
 
   /* QA (read-only, additive): beat counter, so 'one beat per stop' is measurable */
   /* QA (read-only): plain enumerable getters so JSON.stringify(LIGHTSYNC_QA)
@@ -560,7 +638,25 @@
   Object.defineProperty(window.LIGHTSYNC_QA, 'ring', { enumerable: true, get: function () { var NS = window.NETSCENE, TR = NS && NS.tour; return TR && TR.stops ? hueRing(TR.stops).slice() : []; } });
   Object.defineProperty(window.LIGHTSYNC_QA, 'posts', { enumerable: true, get: function () { return QA_POSTS; } });
   Object.defineProperty(window.LIGHTSYNC_QA, 'src', { enumerable: true, get: function () { return SRC; } });
+  Object.defineProperty(window.LIGHTSYNC_QA, 'moments', { enumerable: true, get: function () { return QA_M; } });
+  Object.defineProperty(window.LIGHTSYNC_QA, 'state', { enumerable: true, get: function () { return pageState(); } });
 
+  /* Test-only (?msse=1): a page WITHOUT moments_fx.js plays the moments SSE straight into
+     nb:moment, so the lightstate / story path can be tested on its own. Never on by default. */
+  if (TOUR && /[?&]msse=1\b/.test(location.search) && typeof EventSource === 'function') {
+    setTimeout(function () {
+      if (window.NB_MOMENTS_FX) return;
+      try {
+        var es = new EventSource('/api/moments/stream');
+        es.onmessage = function (ev) {
+          try { var m = JSON.parse(ev.data); window.dispatchEvent(new CustomEvent('nb:moment', { detail: { m: m, t0: Date.now() / 1000 } })); } catch (e) { }
+        };
+        window.LIGHTSYNC_QA.msse = es;
+      } catch (e) { }
+    }, 3000);
+  }
+
+  function start() { booted = true; loop(); }
   if (document.readyState === "complete") setTimeout(start, 4000);
   else addEventListener("load", function () { setTimeout(start, 4000); });
 })();

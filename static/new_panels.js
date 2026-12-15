@@ -180,7 +180,12 @@
     return el;
   }
 
+  function npDark() {
+    var D = window.NB_DARK, b = document.body;
+    return D && D.state ? (D.state === "dark" || D.state === "deep") : !!(b && (b.classList.contains("nb-dark") || b.classList.contains("nb-deep")));
+  }
   window.renderNewPanels = function (d) {
+    if (npDark()) return;              /* nothing repaints while the room is dark */
     d = d || {};
     var zfsBad = (d.zfs || []).some(function (p) { return p.bad; });
     var bk = d.backups || {};
@@ -201,6 +206,9 @@
   if (!window.NP_NO_AUTOPOLL) {
     var tick = function () {
       if (document.hidden) return;
+      /* no polling while the room is dark */
+      var D = window.NB_DARK, b = document.body;
+      if (D && D.state ? (D.state === "dark" || D.state === "deep") : (b && (b.classList.contains("nb-dark") || b.classList.contains("nb-deep")))) return;
       fetch("/api/all").then(function (r) { return r.json(); })
         .then(window.renderNewPanels).catch(function () { });
     };

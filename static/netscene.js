@@ -211,7 +211,10 @@
   function hex(c) { return '#' + ('00000' + c.toString(16)).slice(-6); }
 
   /* ============================ boot ============================ */
-  var NS = null, NS_OVE = null;
+  var NS = null, NS_OVE = null, NS_WK = null, NS_MQ = null;
+  /* state that init() can reach synchronously (boot() runs init() right here, before the
+     rest of this file's module-level lines have executed) */
+  var P3_X0 = 0.395, P3_X1 = 0.605, P3_ON = !/[?&]p3=off/.test(location.search), _p3 = new THREE.Vector3();
   function boot() {
     if (!(window.THREE && window.scene && window.cam && window.rndr && window.ctrl)) { setTimeout(boot, 300); return; }
     try { init(); } catch (e) { console.error('netscene: init failed', e); }
@@ -343,6 +346,7 @@
       if (NS.nodes && NS.nodes.length) buildTour();
     };
     window.NETSCENE = NS;
+    installWake();
     NS.bpm = T_BPM;      // the beat grid, published by lightsync for the lights' kick pulse
     NS.holdFor = function (st) { return onGrid((st && st.hold) || ((st && st.list) ? T_HOLD : T_HOLD_OVER)); };
     /* netscene_universe.js calls this when the universe layout changes (a new
@@ -538,12 +542,16 @@
        the product type scale: body labels 12 px / 400, hub names 13 px / 500,
        a galaxy name 16 px / 500 with its one fact at 12 px, meta 11 px (the
        floor); letter-spacing 0; a 1 px dark outline (not a glow) keeps it
-       legible over the starfield. */
+       legible over the starfield.
+       the wall's names read heavier than the TV's (14 px / 600 under a soft shadow): the
+       weight was the 1.7 px near-opaque outline, not the type. Galaxy names 16 -> 15 px (one step over
+       the TV's, this screen is read from across a room; nothing else goes under 12 px, meta stays 11),
+       the outline 3.4 -> 2.4 px wide at 0.74 and its halo 7 -> 6 px at 0.26. */
   var TXT = {
     font: 'Inter, "Inter Variable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
     S: {
       hub:    { px: 13, w: 500, c: '#e6e9ee' },
-      cap:    { px: 16, w: 500, c: '#e6e9ee' },
+      cap:    { px: 15, w: 500, c: '#e6e9ee' },
       fact:   { px: 12, w: 400, c: '#9aa4b1' },
       grp:    { px: 12, w: 400, c: '#9aa4b1' },
       leaf:   { px: 12, w: 400, c: '#c5ccd6' },
@@ -804,9 +812,9 @@
       var f = txtFont(st); if (f !== curFont) { x.font = f; curFont = f; }
       /* label backing (2026-10-08): a soft wide halo under the tight stroke, so a
          name stays legible over a bright galaxy core without dimming the scene */
-      x.lineWidth = 7; x.strokeStyle = 'rgba(3,5,9,0.32)';
+      x.lineWidth = 6; x.strokeStyle = 'rgba(3,5,9,0.26)';
       x.strokeText(u.txt, px, py);
-      x.lineWidth = 3.4; x.strokeStyle = 'rgba(4,6,10,0.88)';
+      x.lineWidth = 2.4; x.strokeStyle = 'rgba(4,6,10,0.74)';
       x.strokeText(u.txt, px, py);
       x.fillStyle = u.col || st.c;
       x.fillText(u.txt, px, py);
@@ -880,8 +888,8 @@
     if (SC.txt) {
       var st = TXT.S.hub, px = SC.hx + 20, py = SC.hy + 0.5;
       x.font = txtFont(st); x.textAlign = 'left'; x.textBaseline = 'middle'; x.lineJoin = 'round';
-      x.lineWidth = 7; x.strokeStyle = 'rgba(3,5,9,0.32)'; x.strokeText(SC.txt, px, py);
-      x.lineWidth = 3.4; x.strokeStyle = 'rgba(4,6,10,0.88)'; x.strokeText(SC.txt, px, py);
+      x.lineWidth = 6; x.strokeStyle = 'rgba(3,5,9,0.26)'; x.strokeText(SC.txt, px, py);
+      x.lineWidth = 2.4; x.strokeStyle = 'rgba(4,6,10,0.74)'; x.strokeText(SC.txt, px, py);
       x.fillStyle = st.c; x.fillText(SC.txt, px, py);
     }
     x.globalAlpha = 1;
@@ -1523,7 +1531,7 @@
       Object.keys(uSys).forEach(function (aid) {
         var sy = uSys[aid], hub = byId[aid]; if (!hub) return;
         var members = topo.nodes.filter(function (m) { return m === hub || (m._ub && U.sysOf(m._ub) === sy); });
-        caps.push({ txt: sysName(sy), fact: String(sy.count), col: sy.accent || '#8fb0d0',
+        caps.push({ txt: sysName(sy), fact: String(sy.guests ? sy.guests.total : sy.count), col: sy.accent || '#8fb0d0',
                     list: members, x: hub._x, y: hub._y - 6, z: hub._z + sy.R + 16, sys: sy.id });
         /* group captions (2026-10-07): one per category sector of a PVE host,
            one per class ring elsewhere, so a viewer can tell what each cluster
@@ -1797,6 +1805,7 @@
     var M = window.NB_G2MAN;
     if (M === undefined) { if (tries < 120) setTimeout(function () { celV2(B, tries + 1); }, 500); return; }
     psfV2(B);
+    coreLiveV3(B);
     var c = M && M.celestial; if (!c || !B.celExtra || /[?&]cel=v1/.test(location.search)) return;
     var surf = {}, rings = {}, cls = {};
     Object.keys(CEL_V2).forEach(function (k) {
@@ -1807,6 +1816,20 @@
     });
     var lut = c.atmos && c.atmos.rim_lut && c.atmos.rim_lut.file;
     B.celExtra({ base: '/static/assets/galaxy2/', ver: 2, surfaces: surf, rings: rings, classes: cls, rimLut: /[?&]rim=proc/.test(location.search) ? null : lut });
+  }
+  /* every star hub - host and category cores, the gateway, the Internet sun - is the fx.corelive
+     photosphere (24-frame loop, 12 fps, 1k LOD) under its corona, not a flat-shaded disc;
+     ?core=flat keeps the sphere (A/B). CORE_K is the photosphere's gain before the exposure
+     level hubExpose() sets (a resolved disc is exposed just under the grade's ceiling). */
+  var CORE_K = +((/[?&]corek=([\d.]+)/.exec(location.search) || [])[1]) || 1.5;
+  function coreLiveV3(B) {
+    var M = window.NB_G2MAN, f = M && M.v3 && M.v3.fx && M.v3.fx.corelive, lod = f && f.lods && (f.lods['1k'] || f.lods['2k']);
+    if (!lod || !lod.file || !B.coreLive || /[?&]core=flat/.test(location.search)) return;
+    new THREE.TextureLoader().load('/static/assets/galaxy2/' + lod.file, function (t) {
+      t.encoding = THREE.LinearEncoding; t.generateMipmaps = false; t.minFilter = t.magFilter = THREE.LinearFilter;
+      B.coreLive({ tex: t, cols: f.cols, rows: f.rows, frames: f.frames, fps: 12, disc: 0.62, gain: CORE_K });
+      NS.coreLiveOn = true;
+    });
   }
   /* the far bodies' point spread from the baked plates (psf.v2.m3 / m2 / m1) instead of
      the analytic one; ?psf=proc keeps the analytic PSF (QA) */
@@ -3102,6 +3125,7 @@
     st.dist = Math.max(230, Math.min(340, 2.4 * W.spread + 150));
     /* the look point slides from the cluster toward the core until the cluster sits ~0.16 of
        the distance off-axis: inside the 9:16 centre crop, on the far side from the core */
+    st.subjC = cen.clone();                                   // the cluster is the subject (framing, the wake flash)
     st.c = cen.lerp(hp, Math.max(0.04, Math.min(0.30, 0.16 * st.dist / (D * Math.sin(CAT_ROT)))));
     st.litSide = true; st.wedge = { a: W.theta, spread: W.spread, n: W.n, of: members.length };
     return st;
@@ -3155,7 +3179,8 @@
   var ASP_TUNE = { rot: 1.0, el: 0.45, k: 1.35, base: 80, min: 150, max: 460, lerp: 0.22 };
   function tourAspects() {
     var d = NS && NS.tourData, a = d && Array.isArray(d.aspects) ? d.aspects : [];
-    return a.filter(function (x) { return x && typeof x.key === 'string' && x.key.indexOf('asp:') === 0 && x.name; });
+    a = a.filter(function (x) { return x && typeof x.key === 'string' && x.key.indexOf('asp:') === 0 && x.name; });
+    return a;
   }
   function aspectOf(key) {          // the freshest copy of an aspect (cinema.js caption: NS.aspectOf)
     var a = tourAspects();
@@ -3321,7 +3346,19 @@
     return st;
   }
 
+  /* a phone films the wall in 9:16 - the centre crop x 656..1264 of 1920. Every
+     focused stop's subject (the planet of an aspect, the cluster of a category, the core of a
+     galaxy, the Internet star) is slid inside x 700..1220 (with a margin for the sway and the beat
+     dolly), so the subject never sits at or past the crop edge. The rule-of-thirds offset the
+     stops had sideways now comes from their elevation; ?p3=off keeps the earlier framing (A/B). */
+  /* (P3_X0 / P3_X1 / P3_ON / _p3 are declared at the top of the file, for the same reason) */
+  function p3Frame(st) {
+    if (!P3_ON || !st || !st.list || st.stream || !(st.dist > 0) || !st.c) return;
+    if (!stopSubject(st, _p3)) return;
+    stopSafeX(st, { _x: _p3.x, _y: _p3.y, _z: _p3.z }, P3_X0, P3_X1);
+  }
   function finishTour(stops) {
+    stops.forEach(p3Frame);
     var prev = NS.tour;
     NS.tour = { stops: stops, idx: 0, next: 0, phase: 'hold', t0: NS.t, tHold: NS.t,
                 P0: new THREE.Vector3(), T0: new THREE.Vector3(), travelT: 5, manual: false,
@@ -3809,13 +3846,24 @@
     if (TR.phase === 'hold') {
       tourPose(st, t - TR.tHold, TP.pos, TP.tgt);
       glide(dt);
-      var holdDur = onGrid(st.hold || (st.list ? T_HOLD : T_HOLD_OVER));
-      if (e > holdDur && !NS.tourPark) {          // tourPark: QA only, parks the tour
+      /* a cutaway stop (moments) holds for its own bars; the wake and a moment being
+         played in place hold the departure (NS.tourGate) until they are done */
+      var holdDur = TR.cutHold != null ? TR.cutHold : onGrid(st.hold || (st.list ? T_HOLD : T_HOLD_OVER));
+      if (e > holdDur && !NS.tourPark && !(NS.tourGate && NS.tourGate(t, TR))) {          // tourPark: QA only, parks the tour
         /* depart IMMEDIATELY with the union of both stops materialised: the
            outgoing subject recedes while the incoming one grows, so no frame
            of the flight is empty (the old 1 s parked fade-out read as the
            screen breaking on a recording) */
         TR.next = (TR.idx + 1) % TR.stops.length;
+        /* cutaway: one leg to the moment's stop (an existing stop, so the TV and the lights know
+           its key), then the lap resumes where it would have gone */
+        TR.cutHold = null;
+        if (TR.resume != null && !NS.cut) { TR.next = TR.resume % TR.stops.length; TR.resume = null; }
+        if (NS.cut && NS.cut.idx === TR.next) { TR.cutting = NS.cut; TR.cutting.detour = false; NS.cut = null; }   // the lap goes there anyway: no detour
+        else if (NS.cut && NS.cut.idx >= 0 && NS.cut.idx < TR.stops.length && NS.cut.idx !== TR.idx) {
+          if (TR.resume == null) TR.resume = TR.next;
+          TR.next = NS.cut.idx; TR.cutting = NS.cut; NS.cut = null;
+        } else if (NS.cut) NS.cut = null;               // a cutaway to the stop on screen is no cutaway
         var nx = TR.stops[TR.next];
         setFocusLeg(st, nx, unionSpread(st, nx));
         qaEv('depart', nx.key);
@@ -3860,8 +3908,159 @@
         var cur = TR.stops[TR.idx];
         setFocus(cur.ids || null, stopSpread(cur));
         setTourText('Tour: ' + cur.name);
+        if (TR.cutting) { var cu = TR.cutting; TR.cutting = null; TR.cutHold = cu.hold != null ? Math.max(cu.hold, cu.detour === false ? onGrid(cur.hold || (cur.list ? T_HOLD : T_HOLD_OVER)) : 0) : null; if (cu.onArrive) { try { cu.onArrive(tArr, TR); } catch (e) { } } }
+        if (NS.onArriveFx) { try { NS.onArriveFx(cur, TR, tArr); } catch (e) { } }
       }
     }
+  }
+  /* ---- dark and the wake --------------------------------------------
+     NS.phase = 'tour' | 'dark' | 'wake' (lightsync publishes it; the TV follows the wake by
+     lightstate phase "wake" + t0). NS.wakeT0 = the reveal's start, epoch seconds (the first frame
+     of the wake); NS.wakeT0Perf = the same on the page clock (performance.now()).
+     The wake, from the first frame drawn after the presence event (scene clock e):
+       e = 0       black, the current stop's subject flashing (moments_fx supernova frames 0-3 at
+                   0.5 scale) inside a keyhole of the grade's reveal mask
+       e = 0.1-1   the scene revealed through fx.reveal, out from that core, ends at one bar
+       e = 1 bar-0.6 the HUD fades in (NB_DARK.hudIn)
+       e = 1 bar   the first beat: up to 4 replay moments, one bar each (moments_fx decides where:
+                   here when every target is in frame, else a cutaway to the overview), then the
+                   tour departs for its next stop on the grid. */
+  var WK = { on: false, pending: false, t0: 0, hud: false, revealEnd: 0, until: 0, subj: new THREE.Vector3(), done: 0, n: 0 };
+  NS_WK = WK;
+  function stopSubject(st, out) {
+    if (!st) return false;
+    if (st.subj && st.subj.id) {
+      var w = window.NETUNI && NETUNI.worldOf ? NETUNI.worldOf(st.subj.id) : null;
+      if (w) { out.set(w[0], w[1], w[2]); return true; }
+      var tn = st.subj.topo && NS.byId[st.subj.topo]; if (tn && tn._x !== undefined) { out.set(tn._x, tn._y, tn._z); return true; }
+    }
+    if (st.subjC) { out.copy(st.subjC); return true; }
+    if (st.stream) { var a = NS.byId[st.stream.a] || null; if (a && a._cx !== undefined) { out.set(a._cx, a._cy, a._cz); return true; } }
+    if (st.key === 'wan' || st.edge) { var wn = NS.byId.wan; if (wn) { out.set(wn._x, wn._y, wn._z); return true; } }
+    if (!st.list) {                     // an overview: the core galaxy is the subject
+      for (var i = 0; i < NS.nodes.length; i++) if (NS.nodes[i].kind === 'gateway') { var g = NS.nodes[i]; out.set(g._cx !== undefined ? g._cx : g._x, g._cy !== undefined ? g._cy : g._y, g._cz !== undefined ? g._cz : g._z); return true; }
+      out.copy(NS.center); return true;
+    }
+    var n = NS.stopHubPos ? NS.stopHubPos(st, out) : null;
+    if (n || (st && st.c)) return true;
+    return false;
+  }
+  var _wkV = new THREE.Vector3();
+  function screenOf(p, out) {          // world -> [x 0..1, y 0..1 (y up), in front]
+    _wkV.copy(p).project(NS.cam);
+    out[0] = _wkV.x * 0.5 + 0.5; out[1] = _wkV.y * 0.5 + 0.5; out[2] = _wkV.z < 1 ? 1 : 0;
+    return out;
+  }
+  var _wkS = [0, 0, 0];
+  function darkEnter() {
+    WK.on = false; WK.pending = false; NS.phase = 'dark';
+    if (window.MOMENTS && MOMENTS.dark) { try { MOMENTS.dark(); } catch (e) { } }
+  }
+  function wakeBegin(o) {
+    WK.pending = true; WK.on = false; WK.from = o && o.from; NS.phase = 'wake';
+    if (window.MOMENTS && MOMENTS.wake) { try { MOMENTS.wake(o); } catch (e) { } }
+  }
+  function wakeStart(t) {
+    var TR = NS.tour;
+    WK.pending = false; WK.on = true; WK.t0 = t; WK.hud = false; WK.revealEnd = 0; WK.until = 0; WK.n++;
+    NS.wakeT0 = Date.now() / 1000; NS.wakeT0Perf = performance.now();
+    /* a lap frozen mid-leg lands on its destination first (the screen is black: invisible) */
+    if (TR && TR.stops && TR.stops.length && !TR.manual) {
+      if (TR.phase === 'travel') {
+        TR.idx = TR.next; TR.phase = 'hold'; TR.t0 = TR.tHold = t;
+        var cs = TR.stops[TR.idx]; forceFocus(cs.ids || null, stopSpread(cs));
+        if (!TP.pos) { TP.pos = new THREE.Vector3(); TP.tgt = new THREE.Vector3(); }
+        tourPose(cs, 0, TP.pos, TP.tgt); NS.cam.position.copy(TP.pos); NS.ctrl.target.copy(TP.tgt);
+        if (TP.vp) { TP.vp.set(0, 0, 0); TP.vt.set(0, 0, 0); TP.gp = null; }
+        NS.cam.updateMatrixWorld();
+      }
+      TR.cutHold = null; TR.cutting = null; NS.cut = null;
+    }
+    var st = TR && TR.stops ? TR.stops[TR.idx] : null;
+    if (!stopSubject(st, WK.subj)) WK.subj.copy(NS.ctrl.target);
+    if (window.MOMENTS && MOMENTS.flash) { try { MOMENTS.flash(WK.subj, t); } catch (e) { } }
+    qaEv('wake', st ? st.key : '');
+  }
+  var WK_F = 0.18, WK_KEY = 0.055;
+  function wakeTick(t) {
+    /* a deep wake's first frame after the restore recompiles every program (over a second on a desktop GPU):
+       it is drawn black, and the show starts on the frame after it, so the reveal is never swallowed
+       by one long frame */
+    if (WK.pending && WK.from === 'deep' && window.NB_DARK && !NB_DARK.firstFrameAt) {
+      if (window.CINEMA && CINEMA.revealSet) CINEMA.revealSet(-1, 0);
+      return;
+    }
+    if (WK.pending) wakeStart(t);
+    if (!WK.on) return;
+    var e = t - WK.t0, C = window.CINEMA;
+    if (!WK.revealEnd) {
+      NS.cam.updateMatrixWorld(); NS.cam.matrixWorldInverse.copy(NS.cam.matrixWorld).invert();
+      screenOf(WK.subj, _wkS);
+      var p = e < 0.1 ? -1 : -0.5 * WK_F + (1 + WK_F) * Math.min(1, (e - 0.1) / (T_BAR - 0.1));
+      if (C && C.revealSet) C.revealSet(p, _wkS[2] ? WK_KEY : 0, _wkS[0], _wkS[1]);
+      if (!WK.hud && e >= T_BAR - 0.6) { WK.hud = true; if (window.NB_DARK && NB_DARK.hudIn) NB_DARK.hudIn(); }
+      if (e >= T_BAR) {
+        WK.revealEnd = t; NS.wakeRevealEnd = performance.now();
+        if (C && C.revealSet) C.revealSet(null);
+        if (!WK.hud) { WK.hud = true; if (window.NB_DARK && NB_DARK.hudIn) NB_DARK.hudIn(); }
+        qaEv('revealed', '');
+        /* the first beat: the replay (moments_fx) answers how many bars it holds the stop for, or
+           sets NS.cut and lets the tour fly to the overview first */
+        var bars = 0;
+        if (window.MOMENTS && MOMENTS.replayStart) { try { bars = MOMENTS.replayStart(t) || 0; } catch (x) { bars = 0; } }
+        WK.until = t + bars * T_BAR;
+        if (!bars) wakeEnd(t);
+      }
+      return;
+    }
+    if (WK.until && t >= WK.until && !NS.cut && !(NS.tour && NS.tour.cutting)) wakeEnd(t);
+  }
+  /* QA: the camera's angular velocity (view direction, deg/s) - max per leg and per hold, last 64;
+     at 1080p the far star field moves ~17 px per degree, so 90 deg/s ~ 1530 px/s ~ 51 px per 1/30 s */
+  var MQ = { prev: null, cur: null, legs: [] }, _mq = new THREE.Vector3();
+  function motionQa(dt) {
+    var TR = NS.tour; if (!TR || !NS.cam || !(dt > 0)) return;
+    _mq.subVectors(NS.ctrl.target, NS.cam.position); var L = _mq.length(); if (!(L > 0)) return; _mq.divideScalar(L);
+    var key = TR.phase + ':' + (TR.phase === 'travel' ? TR.next : TR.idx);
+    if (!MQ.cur || MQ.cur.k !== key) { MQ.cur = { k: key, ph: TR.phase, to: (TR.stops[TR.phase === 'travel' ? TR.next : TR.idx] || {}).key, max: 0, n: 0 }; MQ.legs.push(MQ.cur); if (MQ.legs.length > 64) MQ.legs.shift(); }
+    if (MQ.prev && dt < 0.1) {
+      var c = Math.max(-1, Math.min(1, MQ.prev.dot(_mq))), w = Math.acos(c) * 57.2958 / dt;
+      if (w > MQ.cur.max) MQ.cur.max = w; MQ.cur.n++;
+    }
+    MQ.prev = (MQ.prev || new THREE.Vector3()).copy(_mq);
+  }
+  NS_MQ = MQ;
+  function wakeEnd(t) {
+    var TR = NS.tour;
+    WK.on = false; WK.until = 0; WK.done++;
+    NS.phase = 'tour';
+    if (window.NB_DARK && NB_DARK.awake) NB_DARK.awake();
+    if (window.MOMENTS && MOMENTS.wakeEnd) { try { MOMENTS.wakeEnd(t); } catch (e) { } }
+    /* depart on this beat (scheduled: the hold branch sees its time as up) unless a cutaway is
+       already flying / holding */
+    if (TR && TR.stops && TR.stops.length && TR.phase === 'hold' && !TR.manual && TR.cutHold == null) {
+      var st = TR.stops[TR.idx];
+      TR.t0 = t - onGrid(st.hold || (st.list ? T_HOLD : T_HOLD_OVER)) - 1e-4;
+    }
+    qaEv('toured', '');
+  }
+  /* departures wait while the wake (reveal + in-place replay) runs; moments_fx adds its own gate */
+  function tourGate(t, TR) {
+    if (WK.on || WK.pending) return !(NS.cut);       // a replay cutaway may leave during the wake
+    if (NS.fxGate) { try { return !!NS.fxGate(t, TR); } catch (e) { } }
+    return false;
+  }
+  /* called from init(): the page-state API (index.html NB_DARK drives it, moments_fx and lightsync read it) */
+  function installWake() {
+    NS.phase = 'tour'; NS.wakeT0 = 0; NS.wakeT0Perf = 0;
+    NS.darkEnter = darkEnter; NS.wakeBegin = wakeBegin; NS.tourGate = tourGate;
+    NS.stopSubject = stopSubject; NS.screenOf = screenOf; NS.wakeTick = wakeTick;
+    NS.T_BAR = T_BAR; NS.T_BEAT = T_BEAT;
+    NS.qaMotion = function () { return NS_MQ ? NS_MQ.legs.map(function (l) { return [l.ph, l.to, Math.round(l.max), l.n]; }) : []; };
+    NS.wakeState = function () { return { on: WK.on, pending: WK.pending, t0: WK.t0, revealEnd: WK.revealEnd, until: WK.until, n: WK.n, done: WK.done, phase: NS.phase }; };
+    /* QA: depart now (the hold branch sees its time as up on the next frame) */
+    NS.departNow = function () { var TR = NS.tour; if (!TR || TR.phase !== 'hold') return false; var st = TR.stops[TR.idx]; TR.t0 = NS.t - (TR.cutHold != null ? TR.cutHold : onGrid(st.hold || (st.list ? T_HOLD : T_HOLD_OVER))) - 1e-4; return true; };
+    NS.holdLeft = function () { var TR = NS.tour; if (!TR || TR.phase !== 'hold') return 0; var st = TR.stops[TR.idx]; return (TR.cutHold != null ? TR.cutHold : onGrid(st.hold || (st.list ? T_HOLD : T_HOLD_OVER))) - (NS.t - TR.t0); };
   }
 
   /* ============================ public API ============================ */
@@ -3950,7 +4149,9 @@
     /* focus fades + the auto-tour camera (yields to the user via MANUAL_HOLD) */
     focusTick(rdt);
     ovEase(rdt);
+    wakeTick(t);
     tourTick(t, rdt);
+    motionQa(rdt);
     hubExpose();
     /* universe layer (netscene_universe.js): called directly, not via another
        netSceneTick wrapper - the wrapper chain is how flows ended up ticking
@@ -4471,7 +4672,7 @@
       if (!kids && n) NS.nodes.forEach(function (q) { if (q.parent === n.id) kids++; });
       if (kids) role = kids + ' connected device' + (kids === 1 ? '' : 's');
     }
-    if (cls === 'pve_host' && sy) role = (sy.count - 1) + ' guests';
+    if (cls === 'pve_host' && sy) role = (sy.guests ? sy.guests.total : sy.count - 1) + ' guests';
     row(g3, 'Role', role);
     var stTxt = { up: 'Up', down: 'Down', idle: 'Asleep', unknown: 'Unknown' }[status] || status;
     var h = '<div class="hd"><div class="nm">' + esc(name) + '</div><div class="cst"><i class="' + esc(status) + '"></i>' + esc(stTxt) + '</div></div>'

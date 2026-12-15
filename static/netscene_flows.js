@@ -92,6 +92,7 @@
                            // arcs stop peaking in one central tangle
   var CHEV_T   = 0.62;     // curve parameter where the direction chevron sits
   var CHEV_SZ  = 10.5;     // chevron sprite size (world units)
+  var CHEV_OFF = !!window.NB_HDR && !/[?&]chev=on/.test(location.search);   // no arrowheads on the HDR wall
   /* HUD-safe region as viewport fractions (measured: x 388-1513, y 129-807 at
      1920x1080). Labels are the widest thing in the scene — a label candidate
      whose screen rect leaves this region is REJECTED, at every camera pose. */
@@ -473,7 +474,9 @@
        traffic at a glance; chatter keeps its single slow mover instead */
     for (var ci2 = 0; ci2 < FL.chev.length; ci2++) {
       var cs = FL.chev[ci2], cf = FL.flows[ci2];
-      if (!cf || (+cf.bps || 0) < TAIL_BPS) { cs.userData.on = false; cs.visible = false; continue; }
+      /* no arrowheads on the HDR wall (a ">" glyph sweeping the frame aliases on
+         a phone); the comets' head + tail already say the direction. ?chev=on brings them back. */
+      if (!cf || (+cf.bps || 0) < TAIL_BPS || CHEV_OFF) { cs.userData.on = false; cs.visible = false; continue; }
       var cu = norm(cf.bps);
       cs.userData.on = true;
       cs.material.color.copy(flowColor(cf, _c));

@@ -1285,6 +1285,16 @@
       EX.thSeen[e.id] = 1; EX.thQueue.push(e); announce(e); return true;
     },
     onThreat: null,
+    /* moments_fx.js: the world point on the country ring at a country's segment (the
+       same angle the intrusion streaks and visitor comets leave from); null before the WAN exists */
+    ccPos: function (cc, out) {
+      var NS = window.NETSCENE, w = NS ? wanPos(NS) : null;
+      if (!EX || !w) return null;
+      var a = ccAngle(cc), RR = RING_R * (EX.k || 1);
+      out = out || new THREE.Vector3();
+      return out.set(w.x - Math.cos(a) * RR, w.y + 18, w.z + Math.sin(a) * RR);
+    },
+    stationPos: function (out) { return EX && EX.st ? (out || new THREE.Vector3()).copy(EX.st.position) : null; },
     /* QA: one fake arrival, the exact path a real one takes (queue, comet,
        tag, station flash, 'galaxy:viewer' -> the panel). e.g. NETEXO.viewer('DE') */
     viewer: function (cc, host) {
@@ -1293,4 +1303,92 @@
       EX.audQ.push({ cc: cc, host: host, t: Date.now() }); announceViewer([cc], host, EX.audPrev); return true;
     }
   };
+})();
+
+/* ---- the Internet and Security stops get a sky behind them -------------------------
+   Those holds were ~13/255 on the wall - a small sun in black sky - the first seconds
+   of most clips. Each of the two stops (and the WAN edge stop) now looks into one of the v2 nebula
+   plates of the galaxy2 manifest (nebulae.v2.em_r: H-alpha with an OIII heart; ref_b: a blue reflection
+   nebula), hung far behind its subject on the stop's own line of sight, so it fills the frame around the
+   sun and is already in view on the leg in. Clearly ambient: fixed in the sky, no data, no motion of its
+   own. Additive (rgb * a, straight alpha), never fogged, behind everything (depth-tested, no depth write).
+   ?nebk=<gain> tunes the plates (QA), ?neb=off removes them. */
+(function () {
+  'use strict';
+  var THREE = window.THREE; if (!THREE) return;
+  var Q = location.search; if (/[?&]neb=off/.test(Q)) return;
+  var GAIN = +((/[?&]nebk=([\d.]+)/.exec(Q) || [])[1]) || 1.2, DIST = 3600, SIZE = 0.95;
+  /* [stop, plate, x, y, gain, size]. Internet and Security were the darkest holds of the tour.
+     Security's blue plate is the faintest of the set: it is larger and brighter now and wraps the star, with
+     a cirrus plate under it on the right; Internet keeps its crimson cloud as it was (red is a status colour,
+     it does not grow) and gains a blue reflection cloud low on the left, where the frame was empty */
+  var WANT = [['asp:internet', 'em_r', 0.18, 0.06, 1, 1], ['asp:internet', 'ref_b', -0.36, -0.20, 1.5, 0.9],
+              ['asp:security', 'ref_b', -0.10, 0.06, 1.8, 1.3], ['asp:security', 'cirrus', 0.42, -0.22, 1.6, 0.95],
+              ['wan', 'em_r', -0.22, 0.04, 1, 1]];
+  var P = { grp: null, sp: {}, sig: '', tex: {} };
+  var VS = 'varying vec2 vUv; void main(){ vUv = uv; vec4 mv = modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0); mv.xy += position.xy * vec2(length(modelMatrix[0].xyz), length(modelMatrix[1].xyz)); gl_Position = projectionMatrix * mv; }';
+  var FS = 'uniform sampler2D map; uniform float uK, uRot; varying vec2 vUv; void main(){ vec2 d = vUv - 0.5; float c = cos(uRot), s = sin(uRot); vec4 t = texture2D(map, vec2(c * d.x - s * d.y, s * d.x + c * d.y) + 0.5); vec3 l = t.rgb * t.a; l = mix(vec3(dot(l, vec3(0.2126, 0.7152, 0.0722))), l, 0.7); gl_FragColor = vec4(l * uK, 1.0); }';
+  function tex(f) {
+    if (P.tex[f]) return P.tex[f];
+    var t = new THREE.TextureLoader().load('/static/assets/galaxy2/' + f);
+    t.encoding = THREE.LinearEncoding; t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter;
+    return (P.tex[f] = t);
+  }
+  function plate(f, rot) {
+    var m = new THREE.ShaderMaterial({ uniforms: { map: { value: tex(f) }, uK: { value: GAIN }, uRot: { value: rot } }, vertexShader: VS, fragmentShader: FS,
+      transparent: true, depthWrite: false, depthTest: true, fog: false,
+      blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
+      blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor });
+    var q = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), m);
+    q.frustumCulled = false; q.renderOrder = -8; q.userData.bg = true; q.raycast = function () { };
+    return q;
+  }
+  function place() {
+    var NS = window.NETSCENE, M = window.NB_G2MAN, TR = NS && NS.tour;
+    var D = window.NB_DARK; if (D && D.state !== 'awake' && D.state !== 'waking') return;
+    if (!NS || !NS.scene || !TR || !TR.stops || M === undefined) return;
+    var nb = M && M.nebulae && M.nebulae.v2; if (!nb) return;
+    if (!P.grp) { P.grp = new THREE.Group(); P.grp.name = 'p1-nebulae'; P.grp.userData.bg = true; NS.scene.add(P.grp); }
+    var vf = Math.tan(NS.cam.fov * Math.PI / 360);
+    var sig = '';
+    WANT.forEach(function (w) {
+      var st = null; for (var i = 0; i < TR.stops.length; i++) if (TR.stops[i].key === w[0]) { st = TR.stops[i]; break; }
+      var f = nb[w[1]] && nb[w[1]].file;
+      var id = w[0] + '#' + w[1];
+      if (!st || !st.c || !(st.dist > 0) || !f) { if (P.sp[id]) P.sp[id].visible = false; return; }
+      var el = st.el || 0.6, az = st.az || 0;
+      var cp = new THREE.Vector3(st.c.x + st.dist * Math.cos(el) * Math.sin(az), st.c.y + st.dist * Math.sin(el), st.c.z + st.dist * Math.cos(el) * Math.cos(az));
+      var dir = st.c.clone().sub(cp).normalize();
+      var right = new THREE.Vector3().crossVectors(dir, new THREE.Vector3(0, 1, 0)).normalize(), up = new THREE.Vector3().crossVectors(right, dir);
+      var d = DIST + st.dist, h = 2 * d * vf;
+      var p = cp.clone().addScaledVector(dir, d).addScaledVector(right, w[2] * h).addScaledVector(up, w[3] * h);
+      var q = P.sp[id];
+      if (!q) { q = P.sp[id] = plate(f, w[2] * 3); P.grp.add(q); }
+      q.position.copy(p); q.scale.set(SIZE * h * (w[5] || 1), SIZE * h * (w[5] || 1), 1); q.userData.g = w[4] || 1;
+      sig += id + p.toArray().map(Math.round).join(',') + ';';
+    });
+    P.sig = sig;
+  }
+  setInterval(place, 3000);
+  /* each plate is in the sky only around its own stop: full while the tour holds there or flies to it,
+     eased out over ~0.7 s once it leaves (at the overview a frame-sized red cloud would bury the estate) */
+  var last = -1;
+  function tick(t) {
+    var NS = window.NETSCENE, TR = NS && NS.tour; if (!TR || !TR.stops || !P.grp) return;
+    var dt = last < 0 ? 0.016 : Math.min(0.2, Math.max(0, t - last)); last = t;
+    var here = (TR.stops[TR.idx] || {}).key, there = TR.phase === 'travel' ? (TR.stops[TR.next] || {}).key : null;
+    Object.keys(P.sp).forEach(function (k) {
+      var q = P.sp[k], sk = k.split('#')[0], want = (sk === here && TR.phase === 'hold') || sk === there ? 1 : 0;
+      var w = q.userData.w == null ? want : q.userData.w;
+      w += (want - w) * (1 - Math.exp(-dt / 0.7)); if (Math.abs(want - w) < 0.003) w = want;
+      q.userData.w = w; q.material.uniforms.uK.value = GAIN * w * (q.userData.g || 1); q.visible = w > 0.003;
+    });
+  }
+  (function wrap() {
+    var prev = window.netSceneTick;
+    if (typeof prev !== 'function') { setTimeout(wrap, 300); return; }
+    var w2 = function (t, dt) { try { prev(t, dt); } finally { try { tick(t); } catch (e) { } } };
+    w2.__exo = prev.__exo; w2.__flows = prev.__flows; window.netSceneTick = w2;   // keep the self-healing wraps' markers
+  })();
+  window.NB_P1NEB = P;
 })();

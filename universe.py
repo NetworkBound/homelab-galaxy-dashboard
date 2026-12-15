@@ -1377,8 +1377,9 @@ _SHORT_RULES = [
     # "TP-Link Deco Node 3" -> "Deco 3"
     (re.compile(r"^tp[-_ ]?link[-_ ]+deco(?:[-_ ]+node)?[-_ ]*(\w*)$", re.I),
      lambda m: ("Deco " + m.group(1)).strip()),
-    # "Switch on UDM port 7" / "Switch (LLDP) on USW port 5" -> "UDM p7 switch"
-    (re.compile(r"^switch(?: \(lldp\))? on (\S+) port (\S+)$", re.I), lambda m: f"{m.group(1)} p{m.group(2)} switch"),
+    # "Switch on UDM port 7" / "Switch (LLDP) on USW port 5" -> "UDM switch" (two on one
+    # parent get their port back from the clash rule: "UDM switch 7")
+    (re.compile(r"^switch(?: \(lldp\))? on (\S+) port \S+$", re.I), lambda m: f"{m.group(1)} switch"),
     # "idrac-22T4R52" -> "iDRAC" (the service tag is noise on a screen)
     (re.compile(r"^idrac(?:[-_ ].*)?$", re.I), lambda m: "iDRAC"),
 ]
@@ -1998,9 +1999,13 @@ CLASS_WORD = {"phone": "Phone", "tablet": "Tablet", "computer": "Computer", "tv_
               "network_device": "Network device", "switch": "Switch", "ap": "Access point",
               "gateway": "Gateway", "pve_host": "Host", "guest_lxc": "Container", "guest_vm": "VM",
               "edge": "Internet", "unknown": "Device"}
-_MAKER_WORD = (("wiz", "Bulb"),)
+_MAKER_WORD = (("wiz", "Bulb"), ("deco", "Deco"))
 # "wiz_a1b2c3", "ESP_1A2B3C", "shellyplug-s-abc123": a maker prefix and a MAC tail
 _ID_LABEL = re.compile(r"^[a-z][a-z0-9-]{1,14}[_-](?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{6,12}$")
+# "deco-a1b2": a known maker and a 4-hex tail (any shorter rule would also eat "srv-db01")
+_MAKER_ID = re.compile(r"^(?:" + "|".join(k for k, _ in _MAKER_WORD) + r")[_-][0-9a-f]{4,5}$")
+# "VM 950" / "CT 951": what Proxmox calls a guest nobody named
+_GUEST_DEFAULT = re.compile(r"^(?:vm|ct)[ -]?(\d+)$", re.I)
 
 
 def raw_label(label):
@@ -2008,7 +2013,13 @@ def raw_label(label):
     s = " ".join(str(label or "").split())
     return (not s or _looks_like_addr(s) or s.lower() in _NO_SHORT
             or s.split(":", 1)[0] in ("ip", "mac", "name", "snmp", "vm") and ":" in s
-            or bool(_ID_LABEL.match(s.lower())))
+            or bool(_ID_LABEL.match(s.lower()) or _MAKER_ID.match(s.lower())))
+
+
+def unnamed_guest(b):
+    """A guest still carrying Proxmox's placeholder name (its own vmid)."""
+    m = _GUEST_DEFAULT.match(str(b.get("label") or "").strip())
+    return bool(m) and str(b.get("id") or "").rsplit(":", 1)[-1] == m.group(1)
 
 
 def is_anon(b):
@@ -2017,7 +2028,7 @@ def is_anon(b):
     lb = str(b.get("label") or "")
     bid = str(b.get("id") or "")
     if bid.startswith(("vm:", "k8s:")):
-        return not lb.strip() or lb == bid     # a guest's name is the operator's own
+        return not lb.strip() or lb == bid or unnamed_guest(b)   # a guest's name is the operator's own
     if raw_label(lb) or lb == bid:
         return True
     return bid.startswith("mac:") and is_laa(bid[4:]) and lb.strip().lower() in _GENERIC_LABELS
@@ -2303,7 +2314,7 @@ def build(obs, store_obj, now=None, fresh=True, topo=None, excluded=None, degrad
     except Exception as e:                       # never sink the build
         print(f"[universe] presence failed: {type(e).__name__}: {e}", flush=True)
     for b in bodies:
-        if b.get("anon") and (raw_label(b.get("label")) or b.get("label") == b["id"]):
+        if b.get("anon") and (raw_label(b.get("label")) or b.get("label") == b["id"] or unnamed_guest(b)):
             b["label"] = class_word(b)             # docs/contracts.md: never an address as a name
     for b in bodies:
         by_class[b["class"]] = by_class.get(b["class"], 0) + 1

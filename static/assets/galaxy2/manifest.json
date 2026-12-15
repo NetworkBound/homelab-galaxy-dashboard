@@ -298,6 +298,29 @@
     "accent": "#ffb347",
     "radius": 0.895,
     "v": 2
+   },
+   "v4": {
+    "file": "galaxies/galaxy_gold_v4.png",
+    "size": 2.0,
+    "accent": "#ffb347",
+    "radius": 0.895,
+    "v": 4,
+    "bytes": 1900296,
+    "px": [
+     2048,
+     2048
+    ],
+    "nucleus": "baked",
+    "peak": 0.93,
+    "fg": {
+     "file": "galaxies/galaxy_gold_v4_fg.png",
+     "px": [
+      1024,
+      1024
+     ],
+     "bytes": 123745,
+     "kind": "young knots (clusters + HII) of the same model, straight alpha; drawn lifted off the disc, differentially rotated, added faintly over the plate"
+    }
    }
   },
   "node:0": {
@@ -310,6 +333,29 @@
     "accent": "#5ad7ff",
     "radius": 0.91,
     "v": 2
+   },
+   "v4": {
+    "file": "galaxies/galaxy_blue_v4.png",
+    "size": 2.0,
+    "accent": "#5ad7ff",
+    "radius": 0.91,
+    "v": 4,
+    "bytes": 2067358,
+    "px": [
+     2048,
+     2048
+    ],
+    "nucleus": "baked",
+    "peak": 0.93,
+    "fg": {
+     "file": "galaxies/galaxy_blue_v4_fg.png",
+     "px": [
+      1024,
+      1024
+     ],
+     "bytes": 147142,
+     "kind": "young knots (clusters + HII) of the same model, straight alpha; drawn lifted off the disc, differentially rotated, added faintly over the plate"
+    }
    }
   },
   "sys:core": {
@@ -2019,5 +2065,36 @@
    "wall_1k_all": 16.0,
    "tv_2k_all": 64.0
   }
+ },
+ "v4": {
+  "v": 4,
+  "date": "2026-12-14",
+  "generator": "numpy, seeded: the v2 model (same specs, seeds, arms) with a development pass (inner profile rises to a compact white-hot nucleus, lanes deeper inside r 0.45, chroma on young light only); params in dev",
+  "dev": {
+   "q": 1.2,
+   "peak": 0.94,
+   "knee": 0.8,
+   "kap_in": 1.5,
+   "kap_r": 0.45,
+   "sat_arm": 1.22,
+   "sat_old": 0.95,
+   "wh0": 0.68,
+   "wh1": 0.88,
+   "whamt": 1.0,
+   "gold": 0.12,
+   "haze": 1.0,
+   "nuc": 1.0,
+   "blend": 0.25,
+   "layer_w": 1.0,
+   "layer_n": 1024,
+   "layer_floor": 0.035,
+   "layer_k": 1.0
+  },
+  "rule": "additive: v1/v2 keys unchanged; v4 is OPT-IN (nexus nxflags platev4, wall ?plates=v4): no consumer uses it by default. nxflags nofg / ?fg=off drop the knot layer.",
+  "keys": [
+   "discs.node:1.v4",
+   "discs.node:0.v4"
+  ],
+  "bytes": 4238541
  }
 }

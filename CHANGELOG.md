@@ -1,5 +1,61 @@
 # Changelog
 
+## Unreleased — honest counts, motion, optional plates
+
+Both screens now count the same problems from the same answer, never read "no
+answer" as "healthy", and move more like a camera operator.
+
+### Added
+
+- **One problem list for both screens.** `/api/tour` is THE outage list: a
+  problem of severity 4 or higher that is not lab gear, a device the registry
+  holds as offline (with or without a Zabbix row), or the UPS on battery with a
+  low battery. The wall and the TV fetch it on one wall-clock beat (the server
+  builds one body per 5 s slot), so the Problems panel, the alert strip, the
+  Estate panel, the overview footer and the Monitoring stop show the same
+  numbers in the same words ("outages", "warnings").
+- **`feeds.problems`** on `/api/tour` says whether the list can be trusted:
+  `ok`, `none` (the problem feed has never answered) or `stale` with the age of
+  the last answer. A failed Zabbix poll keeps the last good answer, marked, instead
+  of wiping it. The pages show "Waiting for data", "Problem feed unavailable" or
+  "Last checked 2 min ago" with a grey dot instead of "All systems normal".
+- **Motion** (`static/motion.js`): `?reel=1` on either page is a showcase lap
+  (the best stops, two-bar legs, longer holds, no cursor, title-safe margins);
+  `?reel=1&aspect=9x16` in a portrait window lays the TV out for vertical video.
+  Numbers count up once when a stop's caption changes and panels enter with a
+  short staggered rise; `prefers-reduced-motion` and `?lite=1` keep fades only.
+- **Optional v4 galaxy plates** (`?plates=v4` on the wall, `nxflags=platev4` on
+  the TV): re-baked plates with the nucleus in the plate and a faint lifted layer
+  of young knots that turns faster inside than outside. Off by default; the
+  default page loads none of their bytes.
+- **`/nexus?nxflags=...`** sets the TV's tuning switches from the URL
+  (`localStorage.nxflags` still applies).
+
+### Changed
+
+- **Security-monitor findings are warnings**, whatever their wording; the
+  Threat row carries them. **The UPS on battery is a warning** until the battery
+  is low (5 minutes or 20 %), then an outage, and it leads both problem lists.
+- **Away is not down.** A device the presence rule calls away (a TV switched off,
+  a phone that left) that does not answer is informational, not an outage; a
+  stopped guest that does not answer is a warning.
+- **Names.** Guests and problem hosts read in the wall's words on the TV
+  ("Zabbix proxy", "PBS"); a guest still called "VM 950" by Proxmox reads "VM";
+  a maker id with a short tail ("deco-a1b2") reads as its class; "Switch on UDM
+  port 7" is "UDM switch". A stopped guest is a hollow grey star, red only when
+  it is meant to be running.
+- **Warm-up.** Right after a restart the pages say "Waiting for data" instead of
+  "0 / 0 services running", "0 switches · all up" or "Home network · 0".
+- **Story lines** count guests the way the one guest count does (bench guests
+  included), and say the one number when the split disagrees with it.
+- **Camera.** Legs land on the downbeat with one monotonic pan, the TV's gaze
+  turns in direction space (no fast re-aim out of a close shot), long sweeps are
+  capped by the time the leg has, and holds push in slowly.
+- **The look.** The wall's grade rolls hot cores off to white; the TV develops
+  the galaxy plates like a deep-sky photograph (a compact nucleus, deeper lanes,
+  colour on the arms) and eases the vibrance at close range.
+- A stale UPS reading older than a day says "over a day ago".
+
 ## Unreleased — moments, an empty room, 4K
 
 The screens now react to what actually happens, stop drawing when nobody is in

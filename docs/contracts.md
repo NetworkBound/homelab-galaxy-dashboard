@@ -188,7 +188,8 @@ spot and a new device never reshuffles the others.
               "facts": [{"k": "Recording", "v": "4 / 4", "s": "ok"},
                         {"k": "Detector", "v": "6.4", "u": "ms", "s": "ok"}],
               "line": "4 cameras recording"}],
- "problems": [{"host": "mini-pc", "text": "no ping response", "sev": 4, "lab": false, "n": 1}]}
+ "problems": [{"host": "mini-pc", "text": "no ping response", "sev": 4, "lab": false, "n": 1}],
+ "feeds": {"problems": {"state": "ok"}}}
 ```
 
 - `key` is one of `asp:internet asp:security asp:web asp:wifi asp:storage asp:power
@@ -199,6 +200,20 @@ spot and a new device never reshuffles the others.
   aspect whose feeds are all missing or stale is listed with `status: "unknown"`.
 - `problems`: one row per host (its worst problem), short host name and plain text,
   no addresses. Lab hosts and stopped guests are never red (`sev` capped at 3).
+  This is the outage list of both screens: an outage is a row with `sev >= 4` that
+  is not `lab`. Besides Zabbix rows it holds a device the registry has as offline
+  (`"not responding"`, with or without a Zabbix row) and the UPS (`host: "UPS"`):
+  on battery is a warning (`sev` 3) until the battery is low, then 5; a low battery
+  on line is 3. An optional `lead: true` (the UPS on battery) sorts first.
+  Security-monitor findings are capped at 3. A device the presence rule calls away
+  that does not answer is `sev` 1.
+- `feeds.problems.state`: `ok` (the list is current), `none` (the problem feed has
+  never answered since the backend started: an empty list means nothing) or
+  `stale` (it answered once and has failed or gone quiet for more than 120 s;
+  `age_s` is the age of the last answer). The pages show "All systems normal" only
+  for `ok`.
+- The body is built once per 5 s wall-clock slot, so two pages that ask in the same
+  slot read the same answer.
 
 ### Story candidates (additive)
 

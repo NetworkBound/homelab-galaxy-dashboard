@@ -52,7 +52,9 @@ Nexus takes a few page flags: `?uhd=1` for a TV whose browser really has a
 3840×2160 on its own frame-time ladder), `?lite=1` for a smart-TV web engine or
 a phone, `?bed=1` for a screen in another room (it never goes dark with the wall
 room and runs the tour itself while the wall sleeps), and `?awake=1` to ignore
-presence altogether.
+presence altogether. On either page `?reel=1` runs a showcase lap for recording
+(add `&aspect=9x16` in a portrait window for vertical video), and `?plates=v4`
+(wall) or `?nxflags=platev4` (Nexus) switches to the optional v4 galaxy plates.
 
 ![Nexus, the estate from orbit](docs/screenshots/nexus-overview.png)
 

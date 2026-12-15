@@ -24,9 +24,12 @@ never to a slow or failing request. Unconfigured upstreams are not polled.
 
 Modes persist in MODE_FILE (DATA_DIR) so a service restart comes back the way
 it was left. Presence does NOT persist across a restart — it always boots
-"active" (fail open), and is_presence_active() also treats a stale "inactive"
-reading (no POST in PRESENCE_STALE_S) as active, so a missed automation call can
-never wedge the wall paused with nobody around to notice.
+"active". A stale reading is fail-dark: it keeps the last state (an automation
+that goes quiet must not light an empty room), and after PRESENCE_SILENT_S
+without any POST one ntfy message is sent, once per silence, when NTFY_URL and
+NTFY_TOPIC are set, so a dead presence feed is noticed by a person. The
+presence body also carries `empty_since` (when `effective` last went false) and
+`wake_id` (+1 on every effective false -> true), which drive the wake reveal.
 `alert` is also entered AUTOMATICALLY: see _auto_alert() for the rule. It is a
 rising-edge detector against a baseline, because an estate that carries
 standing Zabbix problems around the clock would otherwise sit in red forever.
@@ -53,8 +56,12 @@ TIMEOUT = 3
 MODE_FILE = config.MODE_FILE
 MODES = ("wall", "showcase", "ops", "night", "alert")
 # An automation that re-sends the current state on a timer (e.g. every 2 min)
-# only goes stale if it has been silent for several sweeps.
-PRESENCE_STALE_S = config.PRESENCE_STALE_S
+# only goes quiet if it has been silent for several sweeps. Quiet = keep the
+# last state (fail-dark) + one ntfy message after PRESENCE_SILENT_S.
+PRESENCE_SILENT_S = config.PRESENCE_SILENT_S
+NTFY_URL = config.NTFY_URL
+NTFY_TOPIC = config.NTFY_TOPIC
+NTFY_TOKEN = config.NTFY_TOKEN
 # How long one motion report keeps the wall awake. Must be >> the sensor's own
 # occupancy hold or the wall drops while the room is still occupied.
 PRESENCE_GRACE_S = config.PRESENCE_GRACE_S
@@ -325,10 +332,12 @@ def _poll_gpu_series():
 MODE = {"mode": "wall", "prev": "wall", "id": 0, "ts": 0.0, "auto": False, "reason": None, "by": "boot"}
 _AA = {"base": None, "since": 0.0}      # auto-alert baseline + entry time
 
-# Room occupancy, POSTed by a motion-sensor automation. Fails open:
-# is_presence_active() ignores a stale "empty" reading so a missed POST
-# (restart, network blip) can never wedge the wall paused.
+# Room occupancy, POSTed by a motion-sensor automation. Fail-dark: a stale
+# reading keeps its last state; a silent feed is reported once (see _silence_check).
 PRESENCE = {"active": True, "id": 0, "ts": time.time(), "by": "boot", "hold_until": 0.0}
+# effective-presence edges, kept by _eff_update(): POSTs and the grace expiring both move it
+EFF = {"eff": True, "empty_since": None, "wake_id": 0}
+SILENT = {"notified": False, "sent": 0, "last_err": None}
 
 
 def _set_presence(active, by, hold=None):
@@ -355,27 +364,105 @@ def _set_presence(active, by, hold=None):
             changed = True
     if changed:
         print(f"[showtime] presence -> {active} ({by})", flush=True)
+    with _lock:
+        SILENT["notified"] = False           # a POST ends a silence
+    _eff_update(now)
     return changed
 
 
-def is_presence_active():
+def is_presence_active(now=None):
+    """Effective presence. Fail-dark: a stale reading keeps its last state (no stale fail-open)."""
     with _lock:
-        active, ts, hold_until = PRESENCE["active"], PRESENCE["ts"], PRESENCE["hold_until"]
-    now = time.time()
+        active, hold_until = PRESENCE["active"], PRESENCE["hold_until"]
+    now = time.time() if now is None else now
     if now < hold_until:
-        return True
-    if not active and now - ts > PRESENCE_STALE_S:
         return True
     return active
 
 
+def _eff_update(now=None):
+    """Track effective-presence edges: empty_since on true -> false, wake_id += 1 on false -> true."""
+    now = time.time() if now is None else now
+    eff = is_presence_active(now)
+    with _lock:
+        if eff != EFF["eff"]:
+            EFF["eff"] = eff
+            if eff:
+                EFF["wake_id"] += 1
+            else:
+                EFF["empty_since"] = now
+    return eff
+
+
+def presence_state():
+    """{effective, empty_since, wake_id} for moments.py (replay buffer edges)."""
+    eff = _eff_update()
+    with _lock:
+        return {"effective": eff, "empty_since": EFF["empty_since"], "wake_id": EFF["wake_id"]}
+
+
 def _presence_body():
+    eff = _eff_update()
     with _lock:
         body = dict(PRESENCE)
-    body["effective"] = is_presence_active()
+        body["empty_since"] = EFF["empty_since"]
+        body["wake_id"] = EFF["wake_id"]
+    body["effective"] = eff
     body["hold_s"] = max(0, round(body["hold_until"] - time.time()))
     body["grace_s"] = PRESENCE_GRACE_S
     return body
+
+
+def _ntfy_configured():
+    return bool(NTFY_URL and NTFY_TOPIC)
+
+
+def _ntfy_silent(silent_s):
+    """One message to the configured ntfy topic. The token is never logged."""
+    hdrs = {"Title": "Dashboard presence feed silent", "Priority": "default", "Tags": "warning"}
+    if NTFY_TOKEN:
+        hdrs["Authorization"] = "Bearer " + NTFY_TOKEN
+    msg = (f"No presence update for {round(silent_s / 60)} min. The screens keep their last state "
+           "(fail-dark); check the automation that POSTs /api/presence.")
+    r = requests.post(f"{NTFY_URL}/{NTFY_TOPIC}", data=msg.encode(), headers=hdrs, timeout=10)
+    r.raise_for_status()
+
+
+def _silence_check(now=None, send=None):
+    """Fire the one ntfy message when presence has been silent for PRESENCE_SILENT_S. Returns True if sent."""
+    now = time.time() if now is None else now
+    with _lock:
+        silent = now - PRESENCE["ts"]
+        due = silent > PRESENCE_SILENT_S and not SILENT["notified"]
+        if due:
+            SILENT["notified"] = True        # once per silence, even if the send fails (no retry storm)
+    if not due:
+        return False
+    if send is None and not _ntfy_configured():
+        print(f"[showtime] presence silent {silent:.0f} s (no ntfy topic configured)", flush=True)
+        return False
+    try:
+        (send or _ntfy_silent)(silent)
+        with _lock:
+            SILENT["sent"] += 1
+            SILENT["last_err"] = None
+        print(f"[showtime] presence silent {silent:.0f} s: ntfy sent", flush=True)
+        return True
+    except Exception as e:
+        with _lock:
+            SILENT["last_err"] = type(e).__name__
+        print(f"[showtime] presence silent {silent:.0f} s: ntfy failed: {type(e).__name__}", flush=True)
+        return False
+
+
+def _presence_watch():
+    while True:
+        try:
+            _eff_update()
+            _silence_check()
+        except Exception as e:
+            print("[showtime] presence watch:", e, flush=True)
+        time.sleep(0.25)
 
 
 def _load_mode():
@@ -585,5 +672,6 @@ def start(DATA):
     for fn in pollers:
         threading.Thread(target=fn, daemon=True, name="showtime-" + fn.__name__).start()
     threading.Thread(target=_auto_alert, args=(DATA,), daemon=True, name="showtime-autoalert").start()
+    threading.Thread(target=_presence_watch, daemon=True, name="showtime-presence").start()
     print("[showtime] started (ollama x{}, frigate {}, emby {})".format(
         len(OLLAMA_INSTANCES), "yes" if FRIGATE else "no", "yes" if (EMBY_URL and EMBY_KEY) else "no"), flush=True)

@@ -269,8 +269,33 @@ def _mode_body():
     return m
 
 
+_eff = {"eff": True, "empty_since": None, "wake_id": 0}
+_eff_lock = threading.Lock()      # not _lock: the SSE helper calls the body while holding that one
+
+
+def presence_active():
+    """Effective demo presence, tracking its edges the way showtime.py does."""
+    p = _state["presence"]
+    now = time.time()
+    eff = bool(p["active"]) or now < p["hold_until"]
+    with _eff_lock:
+        if eff != _eff["eff"]:
+            _eff["eff"] = eff
+            if eff:
+                _eff["wake_id"] += 1
+            else:
+                _eff["empty_since"] = now
+    return eff
+
+
+def presence_state():
+    """{effective, empty_since, wake_id}: what moments.py reads (showtime.presence_state in a live install)."""
+    eff = presence_active()
+    return {"effective": eff, "empty_since": _eff["empty_since"], "wake_id": _eff["wake_id"]}
+
+
 def _presence_body():
-    p = dict(_state["presence"]); p["effective"] = bool(p["active"]) or time.time() < p["hold_until"]
+    p = dict(_state["presence"]); p.update(presence_state())
     p["hold_s"] = max(0, round(p["hold_until"] - time.time())); p["grace_s"] = 0
     return p
 
@@ -571,6 +596,12 @@ def install_universe(app, data):
     store = os.path.join(tempfile.mkdtemp(prefix="galaxy-demo-"), "universe_slots.json")
     universe.install(app, data, store_path=store)
     threading.Thread(target=_grow, args=(data,), daemon=True, name="demo-grow").start()
+
+
+def install_moments(app, data):
+    """Register /api/moments over the demo DATA (the real moments.py engine, demo presence)."""
+    import moments
+    moments.install(app, data, presence=presence_state)
 
 
 # ---------------------------------------------------------------- Kubernetes

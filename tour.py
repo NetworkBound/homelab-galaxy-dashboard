@@ -638,6 +638,39 @@ def _gpu_watts(S, now):
     return total if seen else None
 
 
+def _ups_facts(u):
+    """The rack UPS (sources.ups_body) -> (facts, story, line, live). Never answered -> nothing at all; answered
+    once and now stale/unreachable -> one "UPS –" fact carrying the age, never a number or a state."""
+    if not isinstance(u, dict):
+        return [], [], None, False
+    if not _src_ok(u):
+        age = _num(u.get("age_s"))
+        return ([_fact("UPS", "\u2013", _ago(age))] if age is not None else []), [], None, False
+    batt = u.get("state") == "battery"
+    ch, rt, ld, lw = (_num(u.get(k)) for k in ("charge_pct", "runtime_s", "load_pct", "load_w"))
+    mins = None if rt is None else int(rt // 60)
+    low = bool(u.get("low_battery")) or (batt and ((mins is not None and mins <= 5) or (ch is not None and ch <= 20)))
+    facts, story, line = [], [], None
+    facts.append(_fact("UPS", "On battery" if batt else "On line", None,
+                       ("crit" if low else "warn") if batt else ("warn" if low else "ok")))
+    if ch is not None:
+        facts.append(_fact("Battery", _fmt(ch), "%" if mins is None else "%% \u00b7 %d min" % mins,
+                           "" if not batt else ("crit" if low else "warn")))
+    if ld is not None:
+        facts.append(_fact("Load", _fmt(ld), "%" if lw is None else "%% \u00b7 ~%s W" % _fmt(lw),
+                           "warn" if ld >= 80 else ""))
+    if batt:
+        left = "" if mins is None else ", %d min left" % mins
+        story.append(_story("Running on battery%s" % left, "status", 1))
+        line = "On battery" + ("" if mins is None else " \u00b7 %d min left" % mins) + \
+               ("" if ld is None else " at %s %% load" % _fmt(ld))
+    elif low:
+        story.append(_story("UPS battery is low", "status", 1))
+    elif mins is not None and ld is not None:
+        story.append(_story("UPS holds %d min at %s %% load" % (mins, _fmt(ld)), "count", 2))
+    return facts, story, line, True
+
+
 def asp_power(D, U, S, now):
     tel = D.get("telemetry") or {}
     ok = _fresh(tel, now)
@@ -669,7 +702,14 @@ def asp_power(D, U, S, now):
         line = f"Server drawing {_fmt(w)} W"
     else:
         line = "Power and cooling"
-    return _aspect(facts, line, ok or gw is not None, None, story)
+    ufacts, ustory, uline, ulive = _ups_facts(D.get("ups"))
+    if ufacts:
+        # the UPS leads the stop; a warm inlet still outranks the battery/load detail (four facts fit)
+        hot = [f for f in facts if f["k"] == "Inlet" and f["s"] in ("warn", "crit")]
+        facts = ufacts[:1] + hot + ufacts[1:] + [f for f in facts if f not in hot]
+        story = ustory + story
+        line = uline or line
+    return _aspect(facts, line, ok or gw is not None or ulive, None, story)
 
 
 def asp_monitoring(D, U, S, now, problems):
@@ -1020,6 +1060,11 @@ def build_problems(D, U):
     return out
 
 
+def _src_ok(d):
+    """A sources.py body that answered (ok) - anything else is absent, never 0."""
+    return isinstance(d, dict) and d.get("ok") is True
+
+
 # ------------------------------------------------------------------- build --
 def build(D, universe_body=None, show=None, now=None):
     now = time.time() if now is None else now
@@ -1031,6 +1076,7 @@ def build(D, universe_body=None, show=None, now=None):
         "asp:wifi": asp_wifi, "asp:storage": asp_storage, "asp:power": asp_power,
         "asp:monitoring": lambda D_, U_, S_, n_: asp_monitoring(D_, U_, S_, n_, problems),
         "asp:ai": asp_ai, "asp:cameras": asp_cameras, "asp:media": asp_media,
+
     }
     aspects = []
     want = [k.strip() for k in (config.TOUR_ASPECTS or []) if k.strip()]
@@ -1204,7 +1250,9 @@ def _sys_story(U, sid, now):
         up = sum(1 for b in bs if b.get("status") == "up")
         cams = [b for b in bs if b.get("class") == "camera"]
         if kind == "clients":
-            st.append(_story("%d of %d home devices online" % (up, len(bs)), "count", 1))
+            # away devices are not in bs (they are "not seen", not a shortfall): no "24 of 24"
+            st.append(_story("%d home devices online" % up if up == len(bs)
+                             else "%d of %d home devices online" % (up, len(bs)), "count", 1))
         elif kind == "network":
             st.append(_story("%d of %d network devices up" % (up, len(bs)), "count", 2))
         elif len(cams) >= 2 and len(cams) >= len(bs) - 1:

@@ -570,6 +570,17 @@ def api_topology():
     return jsonify(_topology() or {})
 
 
+def _all_counts(g):
+    """counts.guests = the one guest count both screens read (universe.guest_counts: VMs and
+    containers, running/total, per node; no host, no departed guest). Absent until Proxmox has answered."""
+    try:
+        import universe
+        gc = universe.guest_counts(g)
+        return {"counts": {"guests": gc}} if gc is not None else {}
+    except Exception:
+        return {}
+
+
 @app.route("/api/all")
 def api_all():
     g = DATA["guests"]
@@ -579,6 +590,7 @@ def api_all():
         "ai_servers": DATA.get("ai_servers") or [], "addons": DATA.get("addons") or {},
         "total": len(g), "running": sum(1 for x in g if x.get("status") == "running"), "ts": DATA["ts"],
         "ts_age": round(time.time() - DATA["ts"], 1) if DATA.get("ts") else None, "ts_err": DATA.get("ts_err"),
+        **_all_counts(g),
         **{k: DATA.get(k) for k in ("nodes2", "zfs", "backups", "frigate", "top", "certs", "zbx2", "latency",
                                     "topology", "probe", "snmp", "telemetry", "edge", "external")
            if DATA.get(k) is not None},
@@ -668,17 +680,100 @@ def _ls_shot(v):
     return t if t in LS_SHOTS else None
 
 
-def _ls_sanitize(d):
+# `phase` is "travel", "hold", "dark" (the room is empty, the screens are black) or "wake" (the
+# reveal is playing; top-level `t0` = reveal start, epoch s). Optional `moment` = the moment the
+# wall is playing right now, {"id","kind","tier","t0","dur","rgb":[r,g,b],"dir":1|-1}. A moment is
+# kept only while presence is effective and only for its own `dur` after `t0`; a bad shape drops
+# the field, never the post.
+LS_PHASES = ("travel", "hold", "dark", "wake")
+LS_MOMENT_KINDS = ("alert", "warn", "ban", "visitor", "backup", "recover", "spike", "device", "ping", "storm")
+LS_MOMENT_ID = re.compile(r"^m-[0-9]{1,12}-[0-9]{1,9}$")
+LS_MOMENT_HOST = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+LS_MOMENT_DUR_MAX = 10.0
+LS_T0_PAST = 30.0
+LS_T0_FUTURE = 5.0
+
+
+def _ls_t0(v, now):
+    """An epoch-seconds start time near the server's clock (30 s back .. 5 s ahead), else None."""
+    if isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f) or not (now - LS_T0_PAST <= f <= now + LS_T0_FUTURE):
+        return None
+    return round(f, 3)
+
+
+def _ls_moment(v, now):
+    """The `moment` object, whitelisted, or None (dropped) for any bad shape or an expired moment."""
+    if not isinstance(v, dict):
+        return None
+    mid, kind, tier = v.get("id"), v.get("kind"), v.get("tier")
+    if not (isinstance(mid, str) and LS_MOMENT_ID.match(mid)) or kind not in LS_MOMENT_KINDS:
+        return None
+    if isinstance(tier, bool) or tier not in (1, 2, 3):
+        return None
+    t0 = _ls_t0(v.get("t0"), now)
+    dur = v.get("dur")
+    if t0 is None or isinstance(dur, bool) or not isinstance(dur, (int, float)) or not math.isfinite(dur) \
+            or not (0 < dur <= LS_MOMENT_DUR_MAX) or now > t0 + dur:
+        return None
+    rgb = v.get("rgb")
+    if not (isinstance(rgb, list) and len(rgb) == 3 and all(isinstance(c, (int, float)) and not isinstance(c, bool)
+                                                            and math.isfinite(c) for c in rgb)):
+        return None
+    d = v.get("dir", 1)
+    if d not in (1, -1) or isinstance(d, bool):
+        return None
+    out = {"id": mid, "kind": kind, "tier": int(tier), "t0": t0, "dur": round(float(dur), 3),
+           "rgb": [max(0, min(255, int(c))) for c in rgb], "dir": int(d)}
+    # optional: the system the moment is on (a node name) and the switch port when known;
+    # a bad value drops only that field
+    h = v.get("host")
+    if isinstance(h, str) and LS_MOMENT_HOST.match(h):
+        out["host"] = h
+    pt = v.get("port")
+    if isinstance(pt, int) and not isinstance(pt, bool) and 1 <= pt <= 1024:
+        out["port"] = pt
+    return out
+
+
+def _ls_live(state, now):
+    """The stored state as it may be served now: a moment past its `dur` is gone."""
+    m = state.get("moment")
+    if m and now > m["t0"] + m["dur"]:
+        state = {k: v for k, v in state.items() if k != "moment"}
+    return state
+
+
+def _ls_present():
+    """Effective room presence; True when nothing reports presence, False when it cannot be read."""
+    try:
+        return bool(_presence_active())
+    except Exception:
+        return False                 # presence unknown: no moment reaches the lights
+
+
+def _ls_sanitize(d, present=True, now=None):
     """The whitelist: a POSTed lightstate body -> the state that is stored and streamed,
     or None when there is no usable rgb. Raises TypeError/ValueError on a field that
-    cannot be coerced (the route answers 400). Every key not named here is dropped."""
+    cannot be coerced (the route answers 400). Every key not named here is dropped.
+    `present` = room presence is effective; False strips `moment` and turns "wake" into "dark"
+    (the lights never get a moment from an empty room, whatever the page sends)."""
+    now = time.time() if now is None else now
     rgb = d.get("rgb") if isinstance(d, dict) else None
     if not (isinstance(rgb, list) and len(rgb) == 3):
         return None
     mode = str(d.get("mode", "tour")).lower()
     if mode not in ("tour", "doom", "alert", "threat"):   # threat: the room flashes red on a new intrusion
         mode = "tour"
-    phase = "travel" if str(d.get("phase", "")).lower() == "travel" else "hold"
+    phase = str(d.get("phase", "")).lower()
+    phase = phase if phase in LS_PHASES else "hold"
+    if phase == "wake" and not present:
+        phase = "dark"
     new_state = {
         "rgb": [max(0, min(255, int(c))) for c in rgb],
         "hue": int(d.get("hue", 0)),
@@ -719,6 +814,14 @@ def _ls_sanitize(d):
         new_state["story"] = story
     if shot:
         new_state["shot"] = shot
+    if phase == "wake":
+        t0 = _ls_t0(d.get("t0"), now)
+        if t0 is not None:
+            new_state["t0"] = t0
+    if present and phase not in ("dark", "wake"):
+        mo = _ls_moment(d.get("moment"), now)
+        if mo:
+            new_state["moment"] = mo
     return new_state
 
 
@@ -733,7 +836,7 @@ def api_lightstate():
     if request.method == "POST":
         d = request.get_json(silent=True) or {}
         try:
-            new_state = _ls_sanitize(d)
+            new_state = _ls_sanitize(d, present=_ls_present())
         except (TypeError, ValueError):
             return jsonify({"ok": False, "err": "bad rgb"}), 400
         if new_state is not None:
@@ -746,7 +849,7 @@ def api_lightstate():
                     LIGHTSTATE = new_state   # still refresh ts
             return jsonify({"ok": True})
         return jsonify({"ok": False, "err": "bad rgb"}), 400
-    body = dict(LIGHTSTATE)
+    body = dict(_ls_live(LIGHTSTATE, time.time()))
     body["stale"] = (time.time() - (body.get("ts") or 0)) > config.LIGHTS_STALE_S
     body["enabled"] = LIGHTENABLE["enabled"]
     return jsonify(body)
@@ -815,7 +918,7 @@ def api_lightstate_stream():
             with _ls_cond:
                 _ls_cond.wait_for(lambda: _ls_version != last, timeout=15)  # noqa: B023 - called at once
                 cur = _ls_version
-                state = LIGHTSTATE
+                state = _ls_live(LIGHTSTATE, time.time())
             if cur != last:
                 last = cur
                 yield "data: " + json.dumps(state) + "\n\n"
@@ -1008,8 +1111,10 @@ DEMO_FEED = None
 if config.DEMO:
     import demo
     DEMO_FEED = demo.install(app, DATA)
+    _presence_active = demo.presence_active
     demo.install_k8s(app)
     demo.install_universe(app, DATA)
+    demo.install_moments(app, DATA)
     try:   # the lights slot starts from the fixture instead of the neutral default
         with open(os.path.join(demo.FIXTURES, "lightstate.json")) as fh:
             LIGHTSTATE = dict(LIGHTSTATE, **json.load(fh)); LIGHTSTATE["ts"] = time.time()
@@ -1037,6 +1142,11 @@ else:
         universe.install(app, DATA)
     except Exception as e:
         print("[universe] not installed:", e, flush=True)
+    try:   # /api/moments (+ /stream): real events -> rate-limited moments; after universe
+        import moments
+        moments.install(app, DATA, presence=showtime.presence_state)
+    except Exception as e:
+        print("[moments] not installed:", e, flush=True)
 
 # /api/tour: the aspect stops + the clean problem list both screens share (demo or live)
 try:
@@ -1044,6 +1154,13 @@ try:
     tour.install(app, DATA)
 except Exception as e:
     print("[tour] not installed:", e, flush=True)
+
+# /api/ups: the UPS gauges read through PROM_URL (answers "not configured" until UPS_METRIC_PREFIX is set)
+try:
+    import sources
+    sources.install(app)
+except Exception as e:
+    print("[sources] not installed:", e, flush=True)
 
 
 def start_background_pollers():
@@ -1054,6 +1171,7 @@ def start_background_pollers():
              ("edge", lambda: __import__("edge").start_edge(DATA)),
              ("threats", lambda: __import__("threats").start(DATA)),
              ("showtime", lambda: __import__("showtime").start(DATA)),
+             ("sources", lambda: __import__("sources").start(DATA)),
              ("addons", lambda: __import__("addons").load(app, DATA, config))]
     if config.ENABLE_PROBE:
         steps.insert(2, ("probe", lambda: __import__("probe").start_probe(DATA)))

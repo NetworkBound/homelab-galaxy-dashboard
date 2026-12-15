@@ -201,6 +201,9 @@ SECTIONS = [
              "Akvorado exporters — whatever your Prometheus scrapes).",
      "fields": [
          F("PROM_URL", "url", "Prometheus URL", type="url", placeholder="http://10.0.0.51:9090"),
+         F("UPS_METRIC_PREFIX", "ups_prefix", "UPS gauge prefix", placeholder="ups_",
+           help="Optional: the rack UPS on the Power stop, from gauges with this name prefix "
+                "(docs/data-sources.md). Empty = no UPS."),
      ]},
     {"id": "ntopng", "title": "ntopng", "test": True, "help": "Host-to-host flows drawn as packet arcs.",
      "fields": [
@@ -286,8 +289,12 @@ SECTIONS = [
      "fields": [
          F("PRESENCE_GRACE_S", "grace_s", "Grace window (s)", type="int", default=900,
            help="How long one motion report keeps the screens awake."),
-         F("PRESENCE_STALE_S", "stale_s", "Stale after (s)", type="int", default=600,
-           help="An 'empty' report older than this is ignored (fails open)."),
+         F("PRESENCE_SILENT_S", "silent_s", "Silent after (s)", type="int", default=900,
+           help="No report for this long sends one ntfy message; the screens keep their last state."),
+         F("NTFY_URL", "ntfy_url", "ntfy server URL", type="url", placeholder="https://ntfy.example.com",
+           help="Optional: where the 'presence feed silent' message goes. Empty = no message."),
+         F("NTFY_TOPIC", "ntfy_topic", "ntfy topic"),
+         F("NTFY_TOKEN", "ntfy_token", "ntfy access token", secret=True),
          F("ALERT_SEV", "alert_sev", "Alert severity", type="int", default=3,
            help="Zabbix severity (0-5) at or above which a NEW problem enters alert mode."),
          F("ALERT_IGNORE", "alert_ignore", "Ignore pattern", default="^High CPU",
@@ -550,6 +557,7 @@ FRIGATE_URL = get("FRIGATE_URL").rstrip("/")
 NVR_IP = get("NP_NVR_IP")
 GRAFANA_URL, GRAFANA_TOKEN = get("GRAFANA_URL").rstrip("/"), get("GRAFANA_TOKEN")
 PROM_URL = get("PROM_URL").rstrip("/")
+UPS_METRIC_PREFIX = get("UPS_METRIC_PREFIX")
 NETMAP_URL = get("NETMAP_URL")
 NTOPNG_URL, NTOPNG_USER, NTOPNG_PASS = get("NTOPNG_URL").rstrip("/"), get("NTOPNG_USER"), get("NTOPNG_PASS")
 NTOPNG_IFNAME, NTOPNG_IFID = get("NTOPNG_IFNAME"), get("NTOPNG_IFID")
@@ -605,7 +613,8 @@ EMBY_URL, EMBY_API_KEY = get("EMBY_URL").rstrip("/"), get("EMBY_API_KEY")
 
 # Lights, presence, alert mode.
 ENABLE_LIGHTS, LIGHTS_STALE_S = get("ENABLE_LIGHTS"), get("LIGHTS_STALE_S")
-PRESENCE_GRACE_S, PRESENCE_STALE_S = get("PRESENCE_GRACE_S"), get("PRESENCE_STALE_S")
+PRESENCE_GRACE_S, PRESENCE_SILENT_S = get("PRESENCE_GRACE_S"), get("PRESENCE_SILENT_S")
+NTFY_URL, NTFY_TOPIC, NTFY_TOKEN = get("NTFY_URL").rstrip("/"), get("NTFY_TOPIC"), get("NTFY_TOKEN")
 ALERT_SEV, ALERT_IGNORE = get("ALERT_SEV"), get("ALERT_IGNORE")
 
 # Features.

@@ -269,6 +269,11 @@ _NAME_CLASS = [
     ("camera", ["reolink", "camera", "-cam", "cam-", "doorbell"]),
 ]
 _OUI_CLASS = {"ec:71:db": "camera"}   # a camera vendor whose OUI UniFi fingerprints poorly
+# makers of one kind of thing, used only when no feed gave a category
+# (smart bulbs otherwise sit in Home as class "unknown" under their DHCP hostnames)
+_VENDOR_CLASS = (("iot", ("wiz", "govee", "tuya", "shelly", "signify", "lifx")),
+                 ("server", ("hewlett packard enterprise",)))
+_WEARABLE = re.compile(r"(^|[\s_-])watch($|[\s_-])")
 _GW_NAMES = ("udm", "unifi", "gateway", "uxg", "usg", "udr")
 _GENERIC_LABELS = {"iphone", "ipad", "android", "localhost", "galaxy", "unknown", "espressif",
                    "pixel", "samsung", "macbook", "windows", "desktop"}
@@ -316,7 +321,13 @@ def _looks_like_addr(label):
         return True
     except ValueError:
         pass
-    return len(s) == 17 and s.count(":") == 5
+    return len(s) == 17 and (s.count(":") == 5 or bool(re.fullmatch(r"(?:[0-9a-f]{2}-){5}[0-9a-f]{2}", s)))
+
+
+def _cam_key(s):
+    """Camera names compare without separators or the word camera: "front_door" ==
+    "Front door camera"."""
+    return " ".join(w for w in re.split(r"[\s_\-]+", str(s or "").lower()) if w and w not in ("camera", "cam"))
 
 
 def _same_24(a, b):
@@ -434,6 +445,17 @@ def client_class(cat, name=None, mac=None, vendor=None, group=None):
         return _OUI_CLASS[str(mac).lower()[:8]]
     if "reolink" in (vendor or "").lower():
         return "camera"
+    v = (vendor or "").lower()
+    if cat in (None, "unknown"):
+        if n.startswith("wiz_"):
+            return "iot"
+        if _WEARABLE.search(n):
+            return "phone"                # a watch is a personal device that comes and goes
+        for vcls, keys in _VENDOR_CLASS:
+            if any(k in v for k in keys):
+                return vcls
+    elif cat == "printer" and "hewlett packard enterprise" in v:
+        return "server"                   # the OUI table reads every "Hewlett ..." as a printer; HPE makes servers
     if group == "host" and (cat in (None, "unknown")):
         return "server"
     cls = CAT_TO_CLASS.get(cat or "unknown", "unknown")
@@ -449,7 +471,7 @@ class Obs:
     """One device as reported by one or more feeds during a single build."""
     __slots__ = ("macs", "vm", "snmp", "ips", "name", "label", "cls", "cat", "topo",
                  "parent_topo", "parent_obs", "status", "m", "src", "sys_hint", "pve_node",
-                 "decl", "parent_ref", "hub", "merge_ok", "reclass_ok", "folded", "lab", "down_why")
+                 "decl", "parent_ref", "hub", "merge_ok", "reclass_ok", "folded", "lab", "down_why", "twin")
 
     def __init__(self, label, cls, status="unknown", src=(), topo=None, mac=None, vm=None,
                  snmp=None, ip=None, name=None, cat=None, parent_topo=None, m=None,
@@ -464,6 +486,7 @@ class Obs:
         # finished Kubernetes job is "stopped"; None = decided in build()
         self.down_why = None
         self.merge_ok = self.reclass_ok = self.folded = False
+        self.twin = None    # id of a stored body this observation replaces (Frigate camera fold)
         self.macs = [mac.lower()] if mac else []
         self.vm, self.snmp, self.name = vm, snmp, name
         self.ips = [str(ip)] if ip and _ip_ok(ip) else []
@@ -529,6 +552,7 @@ class Obs:
         for s in o.src:
             if s not in self.src:
                 self.src.append(s)
+        self.twin = self.twin or getattr(o, "twin", None)
 
 
 class Merger:
@@ -896,6 +920,7 @@ def observe(topo, all_data, gw_lan=(), stas=None, known=None, gmac=None,
     # 5) probe: live hosts nothing else lists (the graph shows only 24)
     probe = all_data.get("probe") or {}
     prtt = probe.get("rtt") or {}
+    site_nets = [net for _sid, _label, net, _accent in _site_defs()]
     for ip in probe.get("unknown") or []:
         ip = str(ip)
         if not _ip_ok(ip):
@@ -914,6 +939,14 @@ def observe(topo, all_data, gw_lan=(), stas=None, known=None, gmac=None,
             m["rtt_ms"] = r["rtt"]
         if r.get("loss") is not None:
             m["loss"] = r["loss"]
+        if gw_lan and not any(_same_24(ip, g) for g in gw_lan) \
+                and not any(net is not None and _in(ip, net) for net in site_nets):
+            # an address that only answers ping on a routed net the gateway has no leg
+            # in (and no declared site covers) is a guest's second interface or a peer's
+            # router: it would sit in Home as a body labelled with its IP
+            excluded.append({"feed": "probe", "key": ip,
+                             "reason": "ping-only address outside the gateway's LANs"})
+            continue
         cls = "unknown"
         if client_cat:
             try:
@@ -930,8 +963,30 @@ def observe(topo, all_data, gw_lan=(), stas=None, known=None, gmac=None,
     fr = all_data.get("frigate") or {}
     fps = {c.get("name"): c for c in (fr.get("cams") or []) if isinstance(c, dict)}
     nvr = next((g for g in M.items if (g.topo or "").startswith("ext:nvr")), None)
+    # The NVR's cameras default to the camera site (they hang off the NVR). One that
+    # UniFi also sees as a camera on THIS LAN ("front_door" = "Front door camera") is
+    # that device: it stays where it is plugged in and gains the NVR's frame rate,
+    # instead of a twin under the NVR.
+    local_cams = {}
+    for g in M.items:
+        if g.cls == "camera" and g.macs and "frigate" not in g.src and _cam_key(g.label):
+            local_cams.setdefault(_cam_key(g.label), g)
     for cam in all_data.get("cameras") or []:
         if not isinstance(cam, str):
+            continue
+        g = local_cams.get(_cam_key(cam))
+        if g is not None:
+            c = fps.get(cam)
+            if c and c.get("fps") is not None:
+                g.m["fps"] = c["fps"]
+                if c.get("dfps") is not None:
+                    g.m["dfps"] = c["dfps"]
+                if not c["fps"] > 0:
+                    g.status = "down"     # on the network but not streaming: a camera fault
+            # the LAN device keeps its own (MAC) identity; a body stored under the Frigate
+            # name is retired into it by derive_same()
+            g.twin = "name:camera:" + cam
+            g.src.append("frigate")
             continue
         c = fps.get(cam)
         m = {}
@@ -961,6 +1016,7 @@ def observe(topo, all_data, gw_lan=(), stas=None, known=None, gmac=None,
         st = "up" if cf.get("up") else ("down" if cf.get("up") is False else "unknown")
         M.add(Obs("Cloudflare", "edge", st, ["cloudflare"], name="cloudflare", cat="network",
                   m=m, parent_topo="wan" if "wan" in topo_ids else None))
+
 
     # operator same-device groups first, so detection sees the merged device
     if same:
@@ -1512,6 +1568,14 @@ def apply_shorts(bodies, systems, overrides=None):
                 b.pop("short", None)
             continue
         s = _short_cached(b.get("label"), b.get("class"))
+        if b.get("anon"):
+            # no name of its own (build() flags it): the label is already a class word or
+            # a model name, and "Phone 82" would only put an id tail back on screen
+            if s:
+                b["short"] = s
+            else:
+                b.pop("short", None)
+            continue
         if s:
             b["short"] = s
             groups.setdefault((b.get("system"), s.lower()), []).append(b)
@@ -1897,6 +1961,196 @@ def expire(store, now, seen_ids, hold_systems=()):
     return gone
 
 
+# ---- presence, names and counts: one rule each -----------------------------------
+# Without this, every body a feed does not report up is "down", and most of those are
+# phones that have left the house, bulbs switched off at the wall and month-old
+# ghosts. The rule, applied in build() to bodies whose feeds ARE answering:
+#
+#   down  (red, down_why "offline")   infrastructure a live feed reports down, for the
+#                                     first DOWN_RED_S since it was last up
+#   stopped (neutral)                 a guest Proxmox lists as powered off (unchanged)
+#   away  (neutral, down_why "gone",  a personal or sleepy device (AWAY_CLASSES) that is
+#          plus away: true)           not on the network: that is its normal life
+#   not seen (neutral, "gone")        anything no feed reports any more, and
+#                                     infrastructure down for longer than DOWN_RED_S
+#   off the map (not in `bodies`)     not seen for AWAY_DROP_S; a guest Proxmox no longer
+#                                     lists, after GUEST_GONE_HOLD_S; a body with no human
+#                                     name, after ANON_HOLD_S. The slot stays reserved in
+#                                     the store for RETAIN_S, so a returning device lands
+#                                     where it was. Hosts, the gateway, the edge and
+#                                     operator-declared devices never leave the map.
+#
+# "away"/"gone" reuse the down_why value the screens already draw in neutral grey
+# ("not seen"), so no client learns a new word. A feed that is NOT answering changes
+# nothing here: its bodies stay "unknown" (build's fresh / unknown_systems), and the
+# clocks below stop at the last healthy build, so an outage never ages a device away.
+AWAY_CLASSES = ("phone", "tablet", "computer", "tv_av", "game_console", "iot", "appliance",
+                "printer", "unknown")
+KEEP_CLASSES = ("pve_host", "gateway", "edge")
+DOWN_RED_S = 7 * 86400
+AWAY_DROP_S = 14 * 86400
+GUEST_GONE_HOLD_S = 86400
+ANON_HOLD_S = 86400
+# what an unnamed body is called (docs/contracts.md: never an IP, a MAC or an integration id)
+CLASS_WORD = {"phone": "Phone", "tablet": "Tablet", "computer": "Computer", "tv_av": "TV",
+              "game_console": "Console", "iot": "Smart device", "appliance": "Appliance",
+              "printer": "Printer", "camera": "Camera", "server": "Server", "storage": "Storage",
+              "network_device": "Network device", "switch": "Switch", "ap": "Access point",
+              "gateway": "Gateway", "pve_host": "Host", "guest_lxc": "Container", "guest_vm": "VM",
+              "edge": "Internet", "unknown": "Device"}
+_MAKER_WORD = (("wiz", "Bulb"),)
+# "wiz_a1b2c3", "ESP_1A2B3C", "shellyplug-s-abc123": a maker prefix and a MAC tail
+_ID_LABEL = re.compile(r"^[a-z][a-z0-9-]{1,14}[_-](?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{6,12}$")
+
+
+def raw_label(label):
+    """True when the label is not a name: empty, an address, or a maker's id."""
+    s = " ".join(str(label or "").split())
+    return (not s or _looks_like_addr(s) or s.lower() in _NO_SHORT
+            or s.split(":", 1)[0] in ("ip", "mac", "name", "snmp", "vm") and ":" in s
+            or bool(_ID_LABEL.match(s.lower())))
+
+
+def is_anon(b):
+    """No feed gave this body a name of its own: a raw label, or the model name every
+    such phone answers to ("iPhone") behind a randomised MAC."""
+    lb = str(b.get("label") or "")
+    bid = str(b.get("id") or "")
+    if bid.startswith(("vm:", "k8s:")):
+        return not lb.strip() or lb == bid     # a guest's name is the operator's own
+    if raw_label(lb) or lb == bid:
+        return True
+    return bid.startswith("mac:") and is_laa(bid[4:]) and lb.strip().lower() in _GENERIC_LABELS
+
+
+def class_word(b):
+    hay = (str((b.get("m") or {}).get("vendor") or "") + " " + str(b.get("label") or "")).lower()
+    for key, word in _MAKER_WORD:
+        if key in hay:
+            return word
+    return CLASS_WORD.get(b.get("class"), "Device")
+
+
+def not_up_s(b, rec, ref):
+    """Seconds this body has not been up, at `ref`: the feed's own clock when it has
+    one (UniFi's last-seen), else the registry's last_up (which build() starts at the
+    first build that sees a record without one, so an old store ages from deploy day)."""
+    if b.get("down_why") == "gone":
+        seen = (rec or {}).get("last_seen")
+        if seen:                                   # measured at ref, so a feed outage ages nothing
+            return max(0.0, ref - seen)
+        if b.get("gone_s") is not None:
+            return float(b["gone_s"])
+    h = (b.get("m") or {}).get("offline_h")
+    if isinstance(h, (int, float)) and not isinstance(h, bool) and h >= 0:
+        return h * 3600.0
+    t = (rec or {}).get("last_up") or (rec or {}).get("first_seen")
+    return max(0.0, ref - t) if t else 0.0
+
+
+def apply_presence(bodies, recs, ref):
+    """The rule above. Returns (visible bodies, number left off the map); mutates the
+    bodies it keeps (down_why, gone_s, away, anon)."""
+    keep, hidden = [], 0
+    for b in bodies:
+        anon = is_anon(b)
+        if anon:
+            b["anon"] = True
+        if b.get("status") == "up":
+            b["m"].pop("offline_h", None)          # a stale twin's clock, folded in
+        if b.get("status") != "down" or b.get("down_why") == "stopped":
+            keep.append(b)
+            continue
+        pinned = b.get("class") in KEEP_CLASSES or "declared" in (b.get("src") or ())
+        age = not_up_s(b, recs.get(b["id"]), ref)
+        if b.get("down_why") != "gone":
+            if pinned or b.get("lab"):
+                keep.append(b)                     # bench gear keeps its own badge and rules
+                continue
+            if b.get("class") in AWAY_CLASSES or age > DOWN_RED_S:
+                b["down_why"], b["gone_s"] = "gone", int(age)
+        if b.get("down_why") == "gone":
+            if b.get("class") in AWAY_CLASSES:
+                b["away"] = True
+            if not pinned:
+                departed_guest = str(b["id"]).startswith("vm:") and not b.get("src")
+                hold = ANON_HOLD_S if anon else (GUEST_GONE_HOLD_S if departed_guest else AWAY_DROP_S)
+                if age > hold:
+                    hidden += 1
+                    continue
+        keep.append(b)
+    return keep, hidden
+
+
+def guest_counts(guests):
+    """THE guest numbers, so both screens and every node label agree. A guest is a VM
+    or container that Proxmox lists on a node right now: not the node, not a guest
+    that was removed and is still held in its slot, not an AI server. Running =
+    Proxmox says "running".
+    /api/all (counts.guests) and /api/universe (counts.guests, systems[].guests) both
+    call this on the same poll_pve list. None when Proxmox has not answered: absent,
+    never zero."""
+    if not isinstance(guests, list) or not guests:
+        return None
+    by = {}
+    for g in guests:
+        if not isinstance(g, dict):
+            continue
+        d = by.setdefault(str(g.get("node") or ""), {"running": 0, "total": 0})
+        d["total"] += 1
+        if g.get("status") == "running":
+            d["running"] += 1
+    return {"running": sum(d["running"] for d in by.values()),
+            "total": sum(d["total"] for d in by.values()),
+            "by_node": dict(sorted(by.items()))}
+
+
+def derive_same(store, obs, now):
+    """Same-device groups the data itself proves ({alias id -> canonical id}, the
+    load_same() shape), so one machine is one body:
+      * two factory MACs one or two apart with the same name: the two NICs of one
+        board ("desktop" x2);
+      * two randomised MACs with the same specific hostname, never online together:
+        one laptop that rotates its MAC per network ("my-laptop" x2). Model names
+        ("iPhone") are not specific and never merge;
+      * a Frigate camera folded into a LAN camera by observe(): the twin stored under
+        its Frigate name.
+    The canonical body is the one that is up now, else the one up most recently."""
+    bodies, alias = store["bodies"], store["alias"]
+    out = {}
+    up_now = {alias.get(k, k) for o in obs if o.status == "up" for k in o.keys() if k.startswith("mac:")}  # noqa: SIM118
+    groups = {}
+    for bid, r in bodies.items():
+        lb = (r.get("label") or "").strip().lower()
+        if not bid.startswith("mac:") or raw_label(lb) or lb in _GENERIC_LABELS or len(lb) < 4:
+            continue
+        if now - r.get("last_seen", 0) > RETAIN_S:
+            continue
+        groups.setdefault((lb, r.get("system"), is_laa(bid[4:])), []).append(bid)
+    for (_lb, _, laa), ids in groups.items():
+        if len(ids) < 2:
+            continue
+        ids.sort(key=lambda i: (i not in up_now, -(bodies[i].get("last_up") or 0),
+                                -bodies[i].get("last_seen", 0), i))
+        canon = ids[0]
+        for other in ids[1:]:
+            if laa:
+                if canon in up_now and other in up_now:
+                    continue               # both online: two machines that share a hostname
+            else:
+                a, b = _mac_int(canon[4:]), _mac_int(other[4:])
+                if a is None or b is None or abs(a - b) > 2:
+                    continue
+            out[other] = canon
+    for o in obs:
+        twin = getattr(o, "twin", None)
+        if twin and o.macs:
+            canon = alias.get("mac:" + o.macs[0], "mac:" + o.macs[0])
+            if canon in bodies and twin in bodies and twin != canon:
+                out[twin] = canon
+    return out
+
+
 # ---- build --------------------------------------------------------------------
 def _lab_override(bid):
     """UNIVERSE_LAB_VMIDS applies to Proxmox guest ids (vm:<node>:<vmid>) only."""
@@ -1929,7 +2183,12 @@ def build(obs, store_obj, now=None, fresh=True, topo=None, excluded=None, degrad
         excluded = []
     with store_obj.lock:
         store = store_obj.load(now)
-        merged = merge_same_in_store(store, load_same())
+        try:
+            auto = derive_same(store, obs, now)
+        except Exception as e:                   # hygiene only: never sink the build
+            print(f"[universe] derive_same failed: {type(e).__name__}: {e}", flush=True)
+            auto = {}
+        merged = merge_same_in_store(store, dict(auto, **load_same()))
         merged = bool(retire_orphans(store)) or merged
         # expire BEFORE allocating, so a slot freed today can be reused today; a
         # body reported in this very build is never expired (alias pre-pass)
@@ -1938,6 +2197,17 @@ def build(obs, store_obj, now=None, fresh=True, topo=None, excluded=None, degrad
         gone = expire(store, now, returning, unknown_systems)
         resolved, changed = resolve(store, obs, now, degraded=degraded, excluded=excluded)
         seen = {bid for bid, _, _ in resolved}
+        for _, o, rec in resolved:
+            # last_up: when this body was last seen up -- or, for a record that has never
+            # been up under this clock (a store written by an older version, a device first
+            # seen down), when the clock started. Unknown history is never read as "long gone".
+            if o.status == "up" or "last_up" not in rec:
+                rec["last_up"] = int(now)          # flushed on the slow beat, like last_seen
+        # the presence clocks run only while the feeds answer (see apply_presence)
+        healthy = bool(fresh) and not degraded
+        if healthy:
+            store["healthy_at"] = int(now)
+        ref = now if healthy else float(store.get("healthy_at") or now)
         if changed or gone or merged:
             store_obj.dirty = True
         elif now - store_obj.saved_at >= PERSIST_EVERY_S:
@@ -2024,6 +2294,17 @@ def build(obs, store_obj, now=None, fresh=True, topo=None, excluded=None, degrad
             if rec.get("last_seen"):
                 b["gone_s"] = max(0, int(now - rec["last_seen"]))
         bodies.append(b)
+    # shell sizes count every stored body, on the map or not: a slot left off the map is
+    # still reserved, and the rings must not re-space when a device drops off
+    all_slots = [(b["system"] or "", str(b["shell"]), b["slot"]) for b in bodies]
+    hidden = 0
+    try:
+        bodies, hidden = apply_presence(bodies, bodies_store, ref)
+    except Exception as e:                       # never sink the build
+        print(f"[universe] presence failed: {type(e).__name__}: {e}", flush=True)
+    for b in bodies:
+        if b.get("anon") and (raw_label(b.get("label")) or b.get("label") == b["id"]):
+            b["label"] = class_word(b)             # docs/contracts.md: never an address as a name
     for b in bodies:
         by_class[b["class"]] = by_class.get(b["class"], 0) + 1
         if b["status"] == "up":
@@ -2051,11 +2332,9 @@ def build(obs, store_obj, now=None, fresh=True, topo=None, excluded=None, degrad
             b["parent"] = None
 
     caps = {}
-    for b in bodies:
-        k = b["system"] or ""
+    for k, sk, slot in all_slots:
         s = caps.setdefault(k, {})
-        sk = str(b["shell"])
-        s[sk] = max(s.get(sk, 0), b["slot"] + 1)
+        s[sk] = max(s.get(sk, 0), slot + 1)
 
     anchors = _anchors(bodies, topo_nodes)
     defs = system_defs()
@@ -2078,7 +2357,7 @@ def build(obs, store_obj, now=None, fresh=True, topo=None, excluded=None, degrad
         a, bb = topo_to_body.get(lk.get("source")), topo_to_body.get(lk.get("target"))
         if a and bb and reparented.get(bb, a) != a:
             continue                       # replaced by the hub -> child link below
-        if a and bb:
+        if a in ids and bb in ids:
             e = {"a": a, "b": bb, "kind": "uplink"}
             if lk.get("measured"):
                 e["bps"] = lk.get("bps")
@@ -2092,7 +2371,7 @@ def build(obs, store_obj, now=None, fresh=True, topo=None, excluded=None, degrad
             links.append({"a": p, "b": b["id"], "kind": "uplink"})
     for f in (topo or {}).get("flows") or []:
         a, bb = topo_to_body.get(f.get("src")), topo_to_body.get(f.get("dst"))
-        if a and bb and f.get("measured"):
+        if a in ids and bb in ids and f.get("measured"):
             links.append({"a": a, "b": bb, "bps": f.get("bps"),
                           "kind": "nfs" if (f.get("proto") or "").upper() == "NFS" else "flow",
                           "proto": f.get("proto")})
@@ -2110,6 +2389,10 @@ def build(obs, store_obj, now=None, fresh=True, topo=None, excluded=None, degrad
                        # counts.down split by why (sums to counts.down): only "offline" is an outage
                        "down_by": {k: sum(1 for b in bodies if b["status"] == "down" and b.get("down_why") == k)
                                    for k in ("offline", "stopped", "gone")},
+                       # of down_by.gone: personal / sleepy devices that are simply not here
+                       "away": sum(1 for b in bodies if b.get("away")),
+                       # held in the store but left off the map (see apply_presence)
+                       "hidden": hidden,
                        "by_class": dict(sorted(by_class.items()))},
             "systems": systems, "bodies": bodies, "links": links,
             "excluded": list(excluded or [])}
@@ -2864,6 +3147,13 @@ def build_from_data(DATA, store_obj, now=None, warm_gave_up=False):
                 traffic={"state": _traffic, "tunnels": load_tunnels()} if _sampler["running"] else None,
                 lab_ips=_zbx.lab_set(now) if _zbx is not None else None, unknown_systems=k8s_held,
                 names=dict(k8s_names, **load_names()) if k8s_names else None)
+    gc = guest_counts(DATA.get("guests"))
+    if gc is not None:
+        res["counts"]["guests"] = gc
+        for sy in res.get("systems") or []:
+            g = gc["by_node"].get(str(sy.get("id") or "").split(":", 1)[-1]) if sy.get("kind") == "pvehost" else None
+            if g is not None:
+                sy["guests"] = dict(g)
     if _traffic_fn[0] is not None:               # demo mode: a synthetic traffic object
         try:
             res["traffic"] = _traffic_fn[0](res, now)

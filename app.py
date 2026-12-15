@@ -225,6 +225,14 @@ def poll_unifi():
         time.sleep(8)
 
 
+def _zbx_failed(prev, err):
+    # a failed poll keeps the last good answer and marks it (error + the old ts): wiping it made "Zabbix did not
+    # answer" read as "no problems" on both pages. Nothing to keep = the bare error.
+    if isinstance(prev, dict) and isinstance(prev.get("alert_hosts"), dict):
+        return dict(prev, error=err)
+    return {"error": err}
+
+
 def poll_zbx():
     if not ZBX_URL:
         return
@@ -268,11 +276,12 @@ def poll_zbx():
                     if hn in labhosts or hn.lower() in labnames: a["lab"] = True
                 for a in alert_hosts.values():   # worst 5 per host, for /api/tour's problem vocabulary
                     a["top"] = sorted(a.get("top", []), key=lambda t: -t["sev"])[:5]
-                DATA["zabbix"] = {"hosts": int(hosts or 0), "problems": len(probs), "sev": sev, "alert_hosts": alert_hosts}
+                DATA["zabbix"] = {"hosts": int(hosts or 0), "problems": len(probs), "sev": sev, "alert_hosts": alert_hosts,
+                                  "ts": time.time()}
             else:
-                DATA["zabbix"] = {"error": "auth"}
+                DATA["zabbix"] = _zbx_failed(DATA.get("zabbix"), "auth")
         except Exception as e:
-            DATA["zabbix"] = {"error": str(e)[:60]}
+            DATA["zabbix"] = _zbx_failed(DATA.get("zabbix"), str(e)[:60])
         time.sleep(15)
 
 

@@ -638,21 +638,50 @@ def _gpu_watts(S, now):
     return total if seen else None
 
 
+UPS_AGE_CAP_S = 86400.0
+
+
+def _ups_read(u):
+    """A live UPS reading -> (on battery, low, minutes left, status); None when there is none. On battery is a
+    warning (amber) until the battery is low; on battery AND low is an outage (red: it has a deadline). A low
+    battery back on line is a warning. The Power stop and the problem row both take
+    their status from here."""
+    if not _src_ok(u):
+        return None
+    batt = u.get("state") == "battery"
+    ch, rt = _num(u.get("charge_pct")), _num(u.get("runtime_s"))
+    mins = None if rt is None else int(rt // 60)
+    low = bool(u.get("low_battery")) or (batt and ((mins is not None and mins <= 5) or (ch is not None and ch <= 20)))
+    return batt, low, mins, "crit" if (batt and low) else ("warn" if (batt or low) else "ok")
+
+
+def ups_problem(u):
+    """The UPS as a problem row (same shape as build_problems), or None: on line and healthy, or no live
+    reading (unknown is not a problem). On battery leads the list on both screens (`lead`)."""
+    r = _ups_read(u)
+    if not r or r[3] == "ok":
+        return None
+    batt, low, mins, _ = r
+    if not batt:
+        return {"host": "UPS", "text": "battery low", "sev": 3, "lab": False, "n": 1}
+    return {"host": "UPS", "text": "on battery" + ("" if mins is None else ", %d min left" % mins),
+            "sev": 5 if low else 3, "lab": False, "n": 1, "lead": True}      # a warning until the battery is low
+
+
 def _ups_facts(u):
     """The rack UPS (sources.ups_body) -> (facts, story, line, live). Never answered -> nothing at all; answered
-    once and now stale/unreachable -> one "UPS –" fact carrying the age, never a number or a state."""
+    once and now stale/unreachable -> one "UPS –" fact carrying the age (capped: a reading with no usable time
+    is "over a day ago", not "11574 d ago"), never a number or a state."""
     if not isinstance(u, dict):
         return [], [], None, False
     if not _src_ok(u):
         age = _num(u.get("age_s"))
-        return ([_fact("UPS", "\u2013", _ago(age))] if age is not None else []), [], None, False
-    batt = u.get("state") == "battery"
-    ch, rt, ld, lw = (_num(u.get(k)) for k in ("charge_pct", "runtime_s", "load_pct", "load_w"))
-    mins = None if rt is None else int(rt // 60)
-    low = bool(u.get("low_battery")) or (batt and ((mins is not None and mins <= 5) or (ch is not None and ch <= 20)))
+        return ([_fact("UPS", "\u2013", _ago(age) if age <= UPS_AGE_CAP_S else "over a day ago")]
+                if age is not None else []), [], None, False
+    batt, low, mins, status = _ups_read(u)
+    ch, ld, lw = (_num(u.get(k)) for k in ("charge_pct", "load_pct", "load_w"))
     facts, story, line = [], [], None
-    facts.append(_fact("UPS", "On battery" if batt else "On line", None,
-                       ("crit" if low else "warn") if batt else ("warn" if low else "ok")))
+    facts.append(_fact("UPS", "On battery" if batt else "On line", None, status))
     if ch is not None:
         facts.append(_fact("Battery", _fmt(ch), "%" if mins is None else "%% \u00b7 %d min" % mins,
                            "" if not batt else ("crit" if low else "warn")))
@@ -719,7 +748,7 @@ def asp_monitoring(D, U, S, now, problems):
     crit_hosts = [p for p in problems if p["sev"] >= 4 and not p["lab"]]
     if z_ok:
         n = len(crit_hosts)
-        facts.append(_fact("Problems", _fmt(n), None, "crit" if n else "ok"))
+        facts.append(_fact("Outages", _fmt(n), None, "crit" if n else "ok"))     # the word of the strip and the panels
     tel = D.get("telemetry") or {}
     tel_ok = _fresh(tel, now)
     so, st = (_num(tel.get("slo_ok")), _num(tel.get("slo_total"))) if tel_ok else (None, None)
@@ -738,9 +767,9 @@ def asp_monitoring(D, U, S, now, problems):
     hosts = _num(z.get("hosts")) if z_ok else None
     story = []
     if z_ok and crit_hosts:
-        story.append(_story("%s with critical problems" % _plural(len(crit_hosts), "host"), "status", 1))
+        story.append(_story(_plural(len(crit_hosts), "outage"), "status", 1))
     elif z_ok and hosts:
-        story.append(_story("%s watched, no critical problems" % _plural(hosts, "host"), "count", 1))
+        story.append(_story("%s watched, no outages" % _plural(hosts, "host"), "count", 1))
     if so is not None and st:
         story.append(_story("%d of %d endpoints up" % (so, st), "status" if so < st else "count", 1 if so < st else 2))
     if h:
@@ -748,7 +777,7 @@ def asp_monitoring(D, U, S, now, problems):
     if md is not None:
         story.append(_story("TLS certificates good for %s more days" % _fmt(md), "age", 3))
     if z_ok and crit_hosts:
-        line = "{} watched, {} with critical problems".format(_plural(hosts or 0, "host"), _fmt(len(crit_hosts)))
+        line = "{} watched, {}".format(_plural(hosts or 0, "host"), _plural(len(crit_hosts), "outage"))
     elif z_ok:
         line = "All systems normal across {}".format(_plural(hosts or 0, "host")) if hosts else "All systems normal"
     else:
@@ -904,6 +933,9 @@ _PAREN_ID = re.compile(r"\s*\((?:CT|VM|LXC)\s*\d+\)", re.I)
 _PVE = re.compile(r"^Proxmox:\s*(VM|LXC)\s*\[(?P<node>[^/\]]+)/(?P<name>[^\]\(]+?)\s*(?:\((?:qemu|lxc)/(?P<id>\d+)\))?\]:\s*(?P<what>.*)$", re.I)
 _PREFIX = re.compile(r"^(?:Alcatel\s+Timetra\s+TiMOS|Cisco\s+IOS(?:\s*XR)?|Juniper\s+Junos|Generic\s+SNMP|Linux|Windows|Proxmox|ICMP|Juniper|Cisco|Nokia|ADVA|Interface|Generic|SNMP|HTTP|DEMO|MikroTik|Ubiquiti|UniFi)\s*:\s*", re.I)
 # "security-mon · active CRITICAL security finding" -> "critical finding" (contracts 9.3: no template boilerplate)
+# any security-monitor finding row, whatever its wording ("Multiple HIGH security findings on <site>", "Unreviewed
+# CRITICAL security findings older than 24h"): a warning, never an outage
+_SECFIND = re.compile(r"\bsecurity\s+findings?\b", re.I)
 _FINDING = re.compile(r"^(?:active\s+)?(critical|high|medium|low)\s+security\s+finding", re.I)
 
 # (pattern on the cleaned text, replacement text)
@@ -999,6 +1031,8 @@ def _clip(s, n=PROBLEM_MAX):
 # fallback ranking when a host's per-problem severity is unknown (older poller)
 _KIND_RANK = {"unreachable": 9, "no_ping_response": 8, "status_critical": 8, "packet_loss": 6,
               "iface": 5, "not_running": 3}
+# "it does not answer": for a device the presence rule calls away, that is the same fact, not a problem
+_REACH_KINDS = ("unreachable", "no_ping_response", "agent_unavailable")
 
 
 def _host_short(host, U):
@@ -1014,18 +1048,58 @@ def _host_short(host, U):
     return (s if len(s) <= 14 else _clip(s, 14)), b
 
 
+PROB_STALE_S = 120.0   # the Zabbix poller runs every 15 s
+
+
+def problem_feed(D, now):
+    """Whether the problem list can be trusted (an empty list from a feed that never answered must not read
+    as "All systems normal"). {"state": "ok"} the list is current; "none" the feed has never answered since the
+    backend started; "stale" it answered once and has failed or gone quiet since (age_s = age of the last answer)."""
+    z = D.get("zabbix") if isinstance(D, dict) else None
+    if not isinstance(z, dict) or not isinstance(z.get("alert_hosts"), dict):
+        return {"state": "none"}
+    ts = _num(z.get("ts"))
+    age = max(0.0, now - ts) if ts else None
+    if z.get("error") or (age is not None and age > PROB_STALE_S):
+        return {"state": "stale", "age_s": round(age)} if age is not None else {"state": "stale"}
+    return {"state": "ok"}
+
+
+def _prob_key(p):
+    return (p["lab"], not p.get("lead"), -p["sev"], -p["n"], p["host"].lower())
+
+
+def _offline(b):
+    """A device the registry holds as offline: down, and not a stopped guest, not away or gone for days, not lab
+    gear. The red bodies of both maps (cinema.js issue(), nexus.js bodyOffline)."""
+    return bool(b and b.get("status") == "down" and not b.get("lab") and not b.get("away")
+                and b.get("down_why") not in ("stopped", "gone"))
+
+
 def build_problems(D, U):
-    """[{host, text, sev, lab, n}] one row per host (the worst), red-worthy first, lab last."""
+    """[{host, text, sev, lab, n}] one row per host (the worst), red-worthy first, lab last.
+
+    THE outage list of both screens (docs/contracts.md 9.3; the wall footer and the TV count from this list, so
+    they cannot disagree): an outage is a row with sev >= 4 that is not lab - a Zabbix
+    problem of that severity, the UPS on battery, or a device the registry holds as offline (_offline) whether
+    Zabbix watches it or not."""
     z = D.get("zabbix") or {}
     ah = z.get("alert_hosts") if isinstance(z, dict) else None
-    if not isinstance(ah, dict):
-        return []
-    out = []
-    for host, a in ah.items():
+    out, seen = [], set()
+    up = ups_problem(D.get("ups"))             # not a Zabbix row: it shows whatever the Zabbix feed does
+    if up:
+        out.append(up)
+    for host, a in (ah.items() if isinstance(ah, dict) else ()):
         if not isinstance(a, dict):
             continue
         hshort, hb = _host_short(host, U)
         host_lab = bool(a.get("lab")) or bool(hb and hb.get("lab")) or bool(re.match(r"(?i)(lab|demo)[-_]", host))
+        # presence (universe.apply_presence): a switched-off TV or a phone that left is away and a device
+        # gone for days is gone - the bodies stopped counting them as down, the problem list still showed a red
+        # "Samsung TV · no ping response". Not answering is informational for them (sev 1: no chip, not an outage),
+        # whatever else they report is a warning at most; a stopped guest that does not answer is a warning.
+        parked = hb.get("down_why") if hb and hb.get("status") == "down" else None
+        away = bool(hb and hb.get("status") == "down" and (hb.get("away") or parked == "gone"))
         top = a.get("top")
         if isinstance(top, list) and top:
             items = [(int(_num(t.get("sev")) or 0), t.get("name")) for t in top if isinstance(t, dict)]
@@ -1036,6 +1110,8 @@ def build_problems(D, U):
         rows = []
         for sev, nm in items:
             text, vmid, kind = problem_text(nm, host)
+            if kind == "finding" or _SECFIND.search(str(nm or "")):
+                sev = min(sev, 3)              # a security-monitor finding is a warning, not an outage; the Threat row carries it
             lab = host_lab or bool(re.search(r"\(synthetic\)|^DEMO:", str(nm or ""), re.I))
             node = host if hb and hb.get("class") == "pve_host" else None
             g = U.guest(vmid, node) if vmid else None
@@ -1047,6 +1123,10 @@ def build_problems(D, U):
             if not exact and kind == "not_running":
                 # the host's max severity belongs to one of the names, not all of them
                 sev = min(sev, 3)
+            if away:
+                sev = 1 if kind in _REACH_KINDS else min(sev, 3)
+            elif parked == "stopped" and kind in _REACH_KINDS:
+                sev = min(sev, 3)
             rows.append({"text": text, "sev": sev, "lab": lab, "rank": _KIND_RANK.get(kind, 4)})
         if not rows:
             continue
@@ -1054,9 +1134,18 @@ def build_problems(D, U):
         w = rows[0]
         if w["lab"]:
             w["sev"] = min(w["sev"], 3)          # lab gear never red
+        elif _offline(hb) and w["sev"] < 4:
+            w["text"], w["sev"] = "not responding", 4       # the device is off the network, whatever else it reports
+        if hb:
+            seen.add(hb.get("id"))
         out.append({"host": hshort, "text": w["text"], "sev": w["sev"], "lab": w["lab"],
                     "n": int(_num(a.get("n")) or len(rows))})
-    out.sort(key=lambda p: (p["lab"], -p["sev"], -p["n"], p["host"].lower()))
+    for bid, b in U.bodies.items():
+        if bid not in seen and _offline(b) and not str(bid).startswith("k8s:"):      # pods and nodes: build() merges them
+            nm = str(b.get("short") or b.get("label") or "Device")
+            out.append({"host": nm if len(nm) <= 14 else _clip(nm, 14), "text": "not responding", "sev": 4,
+                        "lab": False, "n": 1})
+    out.sort(key=_prob_key)
     return out
 
 
@@ -1095,9 +1184,9 @@ def build(D, universe_body=None, show=None, now=None):
     k8s_aspects, k8s_problems = _k8s_parts(U, now)
     if k8s_aspects or k8s_problems:
         aspects += k8s_aspects
-        problems = sorted(problems + k8s_problems,
-                          key=lambda p: (p["lab"], -p["sev"], -p["n"], p["host"].lower()))
-    out = {"v": V, "ts": round(now), "aspects": aspects, "problems": problems}
+        problems = sorted(problems + k8s_problems, key=_prob_key)
+    out = {"v": V, "ts": round(now), "aspects": aspects, "problems": problems,
+           "feeds": {"problems": problem_feed(D, now)}}
     for k, fn in (("systems", build_systems), ("links", build_links), ("estate", build_estate)):
         try:
             v = fn(U, now)
@@ -1177,12 +1266,24 @@ def _is_guest(b):
     return str(b.get("class") or "").startswith("guest_")
 
 
+def _guests(bs):
+    """Guests as THE guest count sees them (universe.guest_counts): every guest Proxmox lists, bench
+    ones included, never one that has left the registry. Dropping lab guests here made a story line
+    disagree with the header's count."""
+    return [b for b in bs if _is_guest(b) and b.get("down_why") != "gone"]
+
+
 def _guest_split(bs):
     up = [b for b in bs if _is_guest(b) and b.get("status") == "up"]
     return (sum(1 for b in up if b.get("class") == "guest_lxc"), sum(1 for b in up if b.get("class") == "guest_vm"))
 
 
-def _guests_text(ct, vm, tail):
+def _guests_text(ct, vm, tail, n=None):
+    """`n` is the one count's running total for the same scope (counts.guests / systems[].guests) when the
+    universe carries it: if the split does not add up to it, the line says the one number instead of two that
+    disagree with the header."""
+    if n is not None and n != ct + vm:
+        return _story("%s running %s" % (_plural(int(n), "guest"), tail), "count", 1) if n > 0 else None
     if ct and vm:
         both = "%s and %s" % (_plural(ct, "container"), _plural(vm, "VM"))
         return _first(_story("%s running %s" % (both, tail), "count", 1), _story("%s %s" % (both, tail), "count", 1),
@@ -1243,9 +1344,9 @@ def _sys_story(U, sid, now):
         if nodes:
             ready = sum(1 for b in nodes if b.get("status") == "up")
             st.append(_story("%d of %d nodes ready" % (ready, len(nodes)), "status" if ready < len(nodes) else "count", 2))
-    elif any(_is_guest(b) for b in bs):
-        ct, vm = _guest_split(bs)
-        st.append(_guests_text(ct, vm, "on %s" % nm))
+    elif _guests(b for b in U.bodies.values() if b.get("system") == sid):
+        ct, vm = _guest_split(_guests(b for b in U.bodies.values() if b.get("system") == sid))
+        st.append(_guests_text(ct, vm, "on %s" % nm, _num((s.get("guests") or {}).get("running"))))
     elif len(bs) >= 2:
         up = sum(1 for b in bs if b.get("status") == "up")
         cams = [b for b in bs if b.get("class") == "camera"]
@@ -1318,7 +1419,7 @@ def build_systems(U, now):
             nm = _sys_name(dict(s, id=sid))
             by = {}
             for b in U.bodies.values():
-                if b.get("system") == sid and _is_guest(b) and not b.get("lab") and b.get("down_why") != "gone":
+                if b.get("system") == sid and _is_guest(b) and b.get("down_why") != "gone":   # = _guests(): lab too
                     by.setdefault(str(b.get("cat") or "infra"), []).append(b)
             cats = {}
             for cat, bs in sorted(by.items()):
@@ -1370,9 +1471,10 @@ def build_estate(U, now):
     hosts = sum(1 for b in bs if b.get("class") == "pve_host" and b.get("status") == "up")
     # "on N hosts" counts the Proxmox hosts, so only their guests (a cluster's pods are not on them)
     pve = {sid for sid, s in U.systems.items() if str(s.get("kind") or "") == "pvehost"}
-    ct, vm = _guest_split([b for b in bs if b.get("system") in pve])
+    ct, vm = _guest_split(_guests(b for b in U.bodies.values() if b.get("system") in pve))
     if hosts and (ct or vm):
-        st.append(_guests_text(ct, vm, "on %s" % _plural(hosts, "host")))
+        st.append(_guests_text(ct, vm, "on %s" % _plural(hosts, "host"),
+                               _num((U.counts.get("guests") or {}).get("running"))))
     # no "N of M devices online" here: the overview caption under this line counts every body the
     # registry knows (bench gear and long-gone ones too), and two different totals on one screen
     # read as a mistake
@@ -1426,18 +1528,28 @@ def _show_now(DATA=None):
         return None
 
 
+def cache_slot(now):
+    """The /api/tour cache slot of a wall-clock time: CACHE_S-long slots aligned to the epoch, so two requests in the same
+    slot share one build whoever asks first (the pages poll on a 10 s beat, 1.5 s into it: nexus.js pollTour)."""
+    return int(now // CACHE_S)
+
+
 def install(app, DATA):
     from flask import Response
 
     @app.route("/api/tour")
     def api_tour():
-        now = time.time()
-        if _cache["body"] is None or now - _cache["at"] >= CACHE_S:
+        # one body per wall-clock slot: the wall and the TV fetch on the same beat and must read the SAME
+        # answer - every count on both screens comes from its problem list. A rolling 5 s age let one page get the body
+        # built just before the other page's request rebuilt it.
+        slot = cache_slot(time.time())
+        if _cache["body"] is None or _cache.get("slot") != slot:
             with _lock:
-                if _cache["body"] is None or time.time() - _cache["at"] >= CACHE_S:
+                if _cache["body"] is None or _cache.get("slot") != slot:
                     res = build(DATA, _universe_now(), _show_now(DATA), now=time.time())
                     _cache["body"] = json.dumps(res, separators=(",", ":"), ensure_ascii=False)
                     _cache["at"] = time.time()
+                    _cache["slot"] = slot
         return Response(_cache["body"], mimetype="application/json", headers={"Cache-Control": "no-store"})
 
     return api_tour

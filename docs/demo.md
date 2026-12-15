@@ -32,6 +32,10 @@ tell the difference.
 | `history_net.json`, `history_gpu.json` | `/api/history`, re-based so the newest sample is "now" |
 | `lightstate.json`, `mode.json`, `presence.json` | the tour position, display mode, presence |
 
+`/api/moments` runs the real engine over the demo data, so the moments on screen
+are the demo feed's own changes. There is no demo UPS: `/api/ups` answers
+`ok: false` and the Power stop shows no UPS facts.
+
 ## The universe and the tour
 
 `/api/universe` and `/api/tour` run the real `universe.py` and `tour.py` over the

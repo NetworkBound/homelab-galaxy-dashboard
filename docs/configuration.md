@@ -131,6 +131,7 @@ An indexed list set in the environment replaces the whole list from
 | `NP_NVR_IP` | *empty* | A camera NVR on another site, drawn as an external topology node. |
 | `GRAFANA_URL` / `GRAFANA_TOKEN` | *unset* | Up/down plus dashboard count. |
 | `PROM_URL` | *unset* | Prometheus base URL: node-exporter temperatures, the telemetry panel, `/api/prom`. |
+| `UPS_METRIC_PREFIX` | *empty* | Name prefix of the UPS gauges in Prometheus (for example `ups_`). Puts the rack UPS on the Power stop and serves `/api/ups`. Empty = no UPS. |
 
 ### Ollama
 
@@ -186,7 +187,8 @@ An indexed list set in the environment replaces the whole list from
 | `ENABLE_LIGHTS` | `false` | `features.lights`; the driver in `deploy/lights/` follows `/api/lightstate`. |
 | `LIGHTS_STALE_S` | `45` | `/api/lightstate` reports `stale: true` after this long without a POST. |
 | `PRESENCE_GRACE_S` | `900` | One positive `/api/presence` report keeps the screens awake this long. |
-| `PRESENCE_STALE_S` | `600` | An "inactive" report older than this is ignored (fails open). |
+| `PRESENCE_SILENT_S` | `900` | No `/api/presence` report for this long sends one ntfy message. The screens keep their last state (fail-dark). |
+| `NTFY_URL`, `NTFY_TOPIC`, `NTFY_TOKEN` | *unset* | Where the "presence feed silent" message goes. Unset = no message. |
 | `ALERT_SEV` | `3` | Zabbix severity at or above which a *new* problem enters alert mode. |
 | `ALERT_IGNORE` | `^High CPU` | Regex of problem names that mean busy, not broken. |
 | `ENABLE_NEXUS` | `true` | `features.nexus`. |
@@ -250,6 +252,8 @@ only): see [k3s.md](k3s.md).
 | `POLL_INTERVAL` | `20` | **Reserved — not yet applied.** Each poller uses its own fixed cadence. |
 | `METRICS_DB` | `<DATA_DIR>/metrics.db` | SQLite history store path. |
 | `HISTORY_DAYS` | `7` | Retention window for sampled history rows. |
+| `STATIC_IMMUTABLE` | `true` | `/static/<file>?h=<content hash>` is served `immutable` for a year. `false` keeps every static response at `no-cache`. |
+| `STATIC_GZIP` | `true` | Gzip text static files and the app's JSON / HTML responses. |
 | `ENABLE_GPU` | `true` | NVML telemetry. Set `false` on a host with no NVIDIA GPU. |
 | `ENABLE_GPU_RENDER` | `false` | Offscreen EGL render to `static/gpu_scene.png`; needs `moderngl`, `numpy`, `Pillow`. Pauses when `/api/presence` says the room is empty. |
 

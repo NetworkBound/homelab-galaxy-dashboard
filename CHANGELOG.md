@@ -1,5 +1,79 @@
 # Changelog
 
+## Unreleased — moments, an empty room, 4K
+
+The screens now react to what actually happens, stop drawing when nobody is in
+the room, and come back with a reveal of what was missed.
+
+### Added
+
+- **Moments** (`moments.py`, `/api/moments` + `/stream`): real events become
+  short on-screen moments — a new problem or warning, a ban at the edge, a
+  visitor from a new country, a finished or failed backup, a recovery with its
+  measured duration, a traffic spike, a new device. Rate limits are server side
+  (one tier-1 moment per 12 s, six per 5 minutes, a flood collapses into one
+  "storm" line), same-key events coalesce into one moment with a count, and every
+  detector baselines on its first reading and after an outage, so a backlog
+  never fires. Texts follow the story rule and never carry an address, a MAC or
+  a client's name. `static/moments_fx.js` draws them on the wall and
+  `static/nexus.js` on the TV, both from a new additive sprite set
+  (`static/assets/galaxy2/v3/fx`). See `docs/contracts.md`.
+- **Dark, deep and wake.** With a presence feed, both screens go black and stop
+  rendering when the room is empty, release their WebGL context after ten
+  minutes, and wake with a reveal. What happened meanwhile is kept (last 60
+  minutes, at most 20, deduplicated) and replayed at the wake.
+- **Lightstate v14**: `phase` gains `dark` and `wake` (with `t0`), and an optional
+  `moment` (`id, kind, tier, t0, dur, rgb, dir`, optional `host` and `port`) names
+  the moment on screen for the light drivers. `app.py` whitelists it, drops it
+  while the room is empty and after its own duration.
+- **The rack UPS on the Power stop** (`sources.py`, `/api/ups`,
+  `UPS_METRIC_PREFIX`): state, runtime and load from gauges in Prometheus. A
+  reading that is stale or failed is shown as "–" with its age, never as a number.
+- **Static files are cached properly** (`staticcache.py`): `/static/<file>?h=<content
+  hash>` is immutable for a year, everything else revalidates, text is gzipped.
+  Pages are rewritten on their way out, so a reload fetches only what changed and
+  a CDN or tunnel in front of the dashboard can keep the rest.
+  `STATIC_IMMUTABLE` / `STATIC_GZIP` turn either half off.
+- **Nexus in 4K** (`/nexus?uhd=1`): the 1080p design scaled to a 3840-wide
+  viewport with crisp HUD text, the scene on its own frame-time ladder up to
+  3840×2160. Opt-in; without the flag nothing changes.
+- **`/nexus?bed=1`**: a profile for a screen in another room. It never goes dark
+  with the wall room, runs the whole tour itself on the beat grid while the wall
+  sleeps, and gets every moment.
+- `/api/presence` carries `empty_since` and `wake_id`; `PRESENCE_SILENT_S`,
+  `NTFY_URL`, `NTFY_TOPIC`, `NTFY_TOKEN`.
+
+### Changed
+
+- **Presence is fail-dark.** A presence reading that goes stale now keeps its
+  last state instead of waking the screens after `PRESENCE_STALE_S` (removed).
+  After `PRESENCE_SILENT_S` (15 minutes) without a report one ntfy message is
+  sent, once per silence, if a topic is configured. An automation that only
+  ever reported "occupied" and relied on the timeout must now report "empty" too
+  (`deploy/homeassistant/presence.yaml.example` does).
+- **One guest count.** `/api/all` (`counts.guests`) and `/api/universe`
+  (`counts.guests`, `systems[].guests`) come from one function, so both screens
+  and every node label show the same running / total numbers.
+- **Who is "down".** Only infrastructure a live feed reports down is red, and
+  for a week. A phone that left the house, a bulb switched off at the wall or a
+  laptop asleep is "away" in neutral grey, and leaves the map after 14 days; its
+  slot stays reserved. A feed that is not answering ages nothing.
+- **Names.** A device no feed has named is called by its class ("Phone", "Bulb",
+  "Camera") instead of a maker id or a MAC tail; the two NICs of one board, a
+  laptop that rotates its MAC, and a camera seen by both the NVR and the LAN are
+  one body.
+- The wall: a richer deep field (a few showpieces, many faint small galaxies, no
+  repeats), per-stop exposure, fuller backdrops at the Internet and Security
+  holds, lighter label outlines with galaxy names at the TV's size, living cores.
+- The TV: distinct problems on the alert strip with an honest remainder, labels
+  that yield to galaxy names, the wall's framing at the star-cluster stops.
+
+### Fixed
+
+- A restored WebGL context no longer deletes objects of the lost one, and a
+  deep wake stays black until the restored context has drawn (one white frame).
+- No panel repaints from the page's own poll while the screens are dark.
+
 ## Unreleased — the story line
 
 Both screens are built to be filmed: a phone pointed at the wall, often cropped

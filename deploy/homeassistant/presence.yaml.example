@@ -5,9 +5,9 @@
 # What it does:
 #   * POSTs /api/presence {"active": true|false} whenever the room's occupancy
 #     sensor changes, on HA start, AND every 2 minutes (a time_pattern sweep).
-#     The sweep matters: the dashboard treats an "inactive" reading older than
-#     PRESENCE_STALE_S as stale and fails open, so HA must keep re-asserting
-#     "empty" or the wall wakes back up on its own. A positive report opens a
+#     The sweep matters: the dashboard keeps the last state it was told
+#     (fail-dark) and, after PRESENCE_SILENT_S without any report, sends one
+#     ntfy message (if NTFY_URL/NTFY_TOPIC are set). A positive report opens a
 #     PRESENCE_GRACE_S (900 s) window; a PIR does not re-trigger for someone
 #     standing still, so short sensor holds must not drop the wall mid-visit.
 #   * A button press wakes the wall for an hour ("hold": 3600).

@@ -228,6 +228,80 @@ repeats it. The candidates come with the tour, all optional:
   measurement is stale. `cats` exist only on Proxmox hosts, for guest categories of
   three or more (the wall's category stops).
 
+## `GET /api/moments` (+ `/stream`) — real events, rate-limited
+
+`moments.py` turns deltas of the data the dashboard already polls into
+"moments" the screens play: a new problem, a ban at the edge, a visitor from a
+new country, a finished backup, a recovery, a traffic spike, a new device.
+Clients never synthesise them.
+
+```
+GET /api/moments
+  {"now", "presence", "wake_id", "empty_since",
+   "replay": [moment...],   # what happened while the room was empty: last 60 min,
+                            # at most 20, deduplicated, highest priority first
+   "recent": [moment...]}   # the last moments shown to the room, newest first
+SSE /api/moments/stream     # one `data:` frame per moment, ": ka" every 15 s
+
+moment = {"id": "m-<ts>-<n>", "kind", "tier": 1|2|3, "sev": 0-5, "t", "emit",
+          "replay", "age_s", "count", "color": "alert|warn|ok|info", "prio",
+          "target": {"sys", "node"?, "lane"?, "cc"?, "stop"?},
+          "text"?, "short"?}
+kind   = alert | warn | ban | visitor | backup | recover | spike | device | ping | storm
+```
+
+- **Presence.** Default subscribers get moments only while presence is
+  effective; while the room is empty the moment goes to `replay` instead and
+  the wake reveal reads it. `?bed=1` on the stream is for a screen in another
+  room: every moment, regardless of the wall room's presence.
+- **Rate limits (server side).** Tier 1 at most one per 12 s, same-key events
+  within 60 s coalesce into one moment with a `count`; tier 2 at most one per
+  20 s and never within 6 s of a tier 1; tier 3 (`ping`, no text) one spark per
+  2 s per system; tiers 1 and 2 together at most 6 per 5 minutes. More than six
+  tier-1 events in 5 minutes collapse into one `storm` moment per episode.
+- **A backlog is not news.** Every detector baselines on its first reading and
+  again after its source was down: a reply after an outage fires nothing.
+- **Text.** `text` (at most 48 characters) and `short` (at most 30) follow the
+  tour's story rule, plus no MAC, no e-mail address and no IPv6 address. Hosts
+  are named by the universe's short name and only when they are infrastructure;
+  a client device is never named (only a product model such as "Pixel 9");
+  countries by name or ISO code.
+- The wall tells the rest of the page when a moment actually starts on screen
+  with a `nb:moment` window event (`detail: {m, t0, dur}`); `lightsync.js`
+  publishes it in lightstate and `story.js` shows its text for that bar.
+
+## `GET /api/ups` — the rack UPS
+
+```
+{"ts", "ok", "age_s", "state": "online"|"battery"|null, "on_battery", "low_battery",
+ "charge_pct", "runtime_s", "load_pct", "load_w", "nominal_w", "input_v", "model"}
+```
+
+`ts` is the reading's own time. A source that does not answer, answers a failed
+read, or whose reading is older than 120 s is `ok: false` with `age_s` = the age
+of the last good reading and **every number null** (never 0, never a stale
+number dressed as live). With `UPS_METRIC_PREFIX` unset the body is `ok: false`
+and the Power stop shows no UPS facts at all. `/api/tour` reads the same body.
+
+## Static files — what may be cached (`staticcache.py`)
+
+```
+/static/<path>?h=<H>   Cache-Control: public, max-age=31536000, immutable
+                       only when <H> is the content hash of the bytes in this response
+anything else          Cache-Control: no-cache   (revalidated every time; 304 on a match)
+```
+
+A URL that is cached for a year can never hold other bytes than the ones its
+hash names: a stale or wrong `?h=` is answered with the current file and
+`no-cache`. Every HTML page is rewritten on its way out so `src` / `href`
+under `/static/` carry `h=`, and one inline script defines
+`window.nbAsset(url)` for `/static/assets/**` and registers it as three.js'
+URL modifier. HTML itself stays `no-cache` with an ETag. Scripts a page loads
+through its own loader list (`window.loadScripts([...])`) are not rewritten:
+they keep `?v=` and revalidate, as before. Text static files and the app's
+JSON / HTML are gzipped when the client asks; streams and images never are.
+`STATIC_IMMUTABLE=false` and `STATIC_GZIP=false` turn either half off.
+
 ## Data the screens read (unchanged shapes, listed for completeness)
 
 `/api/all` (`guests, nodes, nodes2, storage, pools, zfs, backups, unifi, zabbix,
@@ -239,8 +313,15 @@ flows, totals, flow_meta, edge, external`), `/api/gpu`, `/api/showtime`,
 of ±1 so the TV flies the same cinematic leg, `bpm` (60–220, the tour's beat grid),
 `story` (the wall's story line, verbatim: control and invisible characters removed,
 whitespace collapsed, at most 64 characters) and `shot` (`wide | core | planet |
-stream | edge`); anything else is dropped and an unusable `story` / `shot` / `bpm`
-is left out rather than stored), `/api/mode` (+`/stream`), `/api/presence` (+`/stream`),
+stream | edge`); `phase` is `travel | hold | dark | wake` — `dark` while the room
+is empty and the screens are black, `wake` while the reveal plays, with `t0` =
+its start — and an optional `moment` (`{id, kind, tier, t0, dur, rgb, dir,
+host?, port?}`) names the moment the wall is playing, kept only while presence
+is effective and only for its own `dur`; anything else is dropped and an
+unusable `story` / `shot` / `bpm` / `moment` is left out rather than stored),
+`/api/mode` (+`/stream`), `/api/presence` (+`/stream`; the body also carries
+`empty_since`, when `effective` last went false, and `wake_id`, +1 on every
+false → true), `/api/moments` (+`/stream`), `/api/ups`,
 `/api/pulse/stream`, `/api/takeover` (+`/stream`), `/api/history`,
 `/api/inventory`, `/api/telemetry`, `/cam/<name>.jpg`, `/frigate/thumb/<id>.jpg`.
 `edge` contains `cloudflare`, `crowdsec`, `secmon`, `audience`, `threats`; any of

@@ -32,11 +32,15 @@ Three deliberate properties fall out of this shape:
 | `topology.py` | Network topology and flow analysis — UniFi client graph, ntopng host-to-host flows, rate smoothing, and the placement of SNMP-polled devices by LLDP/CDP evidence. |
 | `probe.py` | Optional active ICMP measurement (fping) and the subnet sweep for hosts no controller lists. |
 | `snmp.py` | Optional direct SNMP polling of any managed switch or router: interfaces with measured rates, LLDP/CDP neighbours. Needs `pysnmp`. |
+| `moments.py` | Real events as rate-limited "moments": detectors over the `DATA` cache and the universe, one engine with the limits, the replay buffer for an empty room, `/api/moments` and its stream. |
+| `sources.py` | Small extra feeds. Today the rack UPS, read through Prometheus (`/api/ups`). |
+| `staticcache.py` | Static-file caching and compression: content-hash URLs are immutable, everything else revalidates; gzip for text. |
 | `gpu_render.py` | Optional offscreen EGL render of the scene on the server's GPU, written to the fixed path `/opt/dashboard/static/gpu_scene.png`. |
 | `templates/index.html` | The 3D console. Scene construction, data binding, and the no-WebGL HUD fallback. |
 | `templates/desk.html` | A denser, non-3D view intended for a fixed wall display. |
 | `static/netscene.js`, `static/netscene_flows.js` | Topology and flow rendering layers. |
 | `static/galaxy.js` | Galaxy geometry — spiral arms, planets, rings, satellites. |
+| `static/moments_fx.js` | The wall's on-screen effect for each moment kind: flipbook sprites placed at the moment's target. The TV draws its own from the same sprite set in `static/nexus.js`. |
 | `static/new_panels.js` | HUD renderers for the second-tier telemetry keys: node vitals, ZFS pools, backups, Frigate, top talkers, certificate expiry, recent Zabbix problems, probe latency. |
 
 ## The `DATA` cache

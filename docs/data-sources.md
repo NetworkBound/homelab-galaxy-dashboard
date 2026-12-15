@@ -130,7 +130,34 @@ Three uses:
   Backup Server freshness, unpoller AP clients and WAN rates, Gatus SLO,
   LiteLLM traffic, CrowdSec alerts/bans, Akvorado flow rates. Every metric is
   optional: what your Prometheus does not scrape is simply `null`;
-- `/api/prom?query=` — a read-only PromQL passthrough for the pages.
+- `/api/prom?query=` — a read-only PromQL passthrough for the pages;
+- the **rack UPS** (`UPS_METRIC_PREFIX`, `sources.py`, `/api/ups`): see below.
+
+### The rack UPS
+
+**Config:** `PROM_URL`, `UPS_METRIC_PREFIX`
+
+The UPS is read from Prometheus rather than from NUT directly, so NUT can stay
+on loopback on the host the UPS is plugged into. A small exporter there writes
+gauges for node_exporter's textfile collector and the dashboard asks Prometheus
+for every series whose name starts with the prefix. With `ups_`:
+
+| Gauge | NUT variable |
+|---|---|
+| `ups_info{model="...",status="OL"} 1` | `ups.model`, `ups.status` flags (`OL`, `OB`, `LB`, ...) |
+| `ups_battery_charge_percent` | `battery.charge` |
+| `ups_battery_runtime_seconds` | `battery.runtime` |
+| `ups_load_percent` | `ups.load` |
+| `ups_realpower_nominal_watts` | `ups.realpower.nominal` |
+| `ups_input_voltage_volts` | `input.voltage` |
+| `ups_read_ok` | 1 when the exporter reached the UPS |
+| `ups_read_timestamp_seconds` | when the exporter last read it |
+
+The Power stop then says "UPS holds 42 min at 31 % load" or "Running on
+battery", and the reading carries its own timestamp: Prometheus keeps serving a dead
+writer's last sample, so a reading older than two minutes is shown as "–" with
+its age, never as a live number. No exporter ships with the dashboard; any
+script that writes those eight gauges will do.
 
 ## Remote GPU exporters
 
@@ -377,8 +404,13 @@ hardware decode, bitrate, progress, live TV), remote vs LAN clients →
   `/api/lightcolor` carries per-screen colours; `/api/lightenable` is the
   automation's intent (off = the driver writes nothing).
 - `/api/presence` (GET/POST + SSE) is fed by a motion-sensor automation
-  (`deploy/homeassistant/presence.yaml.example`). Both screens pause rendering
-  and the offscreen EGL render idles when the room is empty.
+  (`deploy/homeassistant/presence.yaml.example`). Both screens go black and stop
+  rendering when the room is empty, release their GPU memory after a longer
+  absence, and come back with a short reveal; the offscreen EGL render idles.
+  The feed is fail-dark: a reading that goes stale keeps its last state, and
+  after `PRESENCE_SILENT_S` without a report one ntfy message is sent
+  (`NTFY_URL`, `NTFY_TOPIC`), so a dead automation is noticed by a person
+  instead of by a wall that woke itself up.
 - `/api/mode` (GET/POST + SSE): `wall | showcase | ops | night | alert`,
   persisted in `DATA_DIR/.mode.json`.
 

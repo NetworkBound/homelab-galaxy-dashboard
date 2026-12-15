@@ -47,6 +47,13 @@ and Nexus follows it, naming the same subject at the same moment. Point two
 kiosk browsers at them (see [`deploy/kiosk/`](deploy/kiosk/)) and you have a
 two-screen NOC wall.
 
+Nexus takes a few page flags: `?uhd=1` for a TV whose browser really has a
+3840-wide viewport (the 1080p design scaled up, the scene rendered at up to
+3840×2160 on its own frame-time ladder), `?lite=1` for a smart-TV web engine or
+a phone, `?bed=1` for a screen in another room (it never goes dark with the wall
+room and runs the tour itself while the wall sleeps), and `?awake=1` to ignore
+presence altogether.
+
 ![Nexus, the estate from orbit](docs/screenshots/nexus-overview.png)
 
 ### Any number of nodes
@@ -248,6 +255,8 @@ The front end is just a client of a small JSON API; drive your own view from it.
 | `GET /api/history?...` | Time series for a guest, a GPU, the network, or a host's latency |
 | `GET /api/mode` · `/api/presence` (+ `/stream`) | Display mode and room presence |
 | `GET /api/lightstate` (+ `/stream`) | The tour position the lights and the TV follow |
+| `GET /api/moments` (+ `/stream`) | Real events as rate-limited moments, and what happened while the room was empty |
+| `GET /api/ups` | The rack UPS, when `UPS_METRIC_PREFIX` is set |
 | `GET /cam/<name>.jpg` | A camera still, proxied server-side |
 
 Full shapes, including what the screens depend on, are in

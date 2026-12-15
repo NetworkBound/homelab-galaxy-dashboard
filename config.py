@@ -339,6 +339,9 @@ SECTIONS = [
            help="Reserved: pollers currently use fixed cadences."),
          F("ENABLE_GPU", "gpu", "Local NVIDIA telemetry", type="bool", default=True),
          F("ENABLE_GPU_RENDER", "gpu_render", "Server-side EGL render", type="bool", default=False),
+         F("STATIC_IMMUTABLE", "static_immutable", "Cache hashed static files for a year", type="bool",
+           default=True, help="/static/<file>?h=<content hash> is served immutable; off = always revalidate."),
+         F("STATIC_GZIP", "static_gzip", "Compress text responses", type="bool", default=True),
          F("ENABLE_PROBE", "probe", "Active ICMP probing", type="bool", default=False,
            help="fping RTT/jitter/loss per node plus a subnet sweep for unknown hosts. Needs fping."),
          F("NP_CERT_HOSTS", "cert_hosts", "TLS hosts to watch", type="csv", default=[],
@@ -709,6 +712,7 @@ DATA_DIR = get("DATA_DIR") or os.getcwd()
 METRICS_DB = get("METRICS_DB") or os.path.join(DATA_DIR, "metrics.db")
 HISTORY_DAYS, POLL_INTERVAL = get("HISTORY_DAYS"), get("POLL_INTERVAL")
 ENABLE_GPU, ENABLE_GPU_RENDER, ENABLE_PROBE = get("ENABLE_GPU"), get("ENABLE_GPU_RENDER"), get("ENABLE_PROBE")
+STATIC_IMMUTABLE, STATIC_GZIP = get("STATIC_IMMUTABLE"), get("STATIC_GZIP")
 CERT_HOSTS = get("NP_CERT_HOSTS")
 SETUP_UI = get("SETUP_UI")
 MODE_FILE = os.path.join(DATA_DIR, ".mode.json")            # display mode survives a restart

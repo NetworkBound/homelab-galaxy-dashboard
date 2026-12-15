@@ -1162,6 +1162,13 @@ try:
 except Exception as e:
     print("[sources] not installed:", e, flush=True)
 
+# static files: ?h=<content hash> URLs are immutable for a year, the rest stays no-cache; gzip for text
+try:
+    import staticcache
+    staticcache.install(app)
+except Exception as e:
+    print("[staticcache] not installed (Flask defaults stay):", e, flush=True)
+
 
 def start_background_pollers():
     for fn in (poll_pve, poll_unifi, poll_zbx, poll_cams, poll_sources, poll_health, poll_netmap, poll_fleet, sampler):

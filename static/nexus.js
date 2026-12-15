@@ -159,6 +159,11 @@
   var BED = /[?&]bed=1(?:&|$)/.test(location.search), FC = BED && /[?&]fc=1(?:&|$)/.test(location.search);
   var LITE = (/[?&]lite=0/.test(location.search) || (BED && !/[?&]lite=1/.test(location.search))) ? false : !!(NXF.lite || /[?&]lite=1/.test(location.search) || /Tizen|SMART-TV|SmartTV|Web0S|webOS|CrKey|Android TV|AFT[A-Z]|Mobi/i.test(navigator.userAgent));
   if (LITE) { NXF.ldr = 1; NXF.nohaze = 1; }
+  /* the shared direction layer (motion.js): ?reel=1 showcase lap, reduced motion, UI motion helpers.
+     LITE (TV web engines, phones) gets fades only: no slides, no count-ups, no hold push-in. */
+  var NBD = window.NB_MOTION || {}, REEL = NBD.reel || null;
+  if (NBD.setLite) NBD.setLite(LITE);
+  function uiCalm() { return !NBD.ui || NBD.ui.calm(); }
   /* who follows the room's presence: only the kiosk next to the wall. LITE, the stream profile and ?awake=1 keep
      rendering whoever is (not) in that room */
   var PRESENCE_PAGE = !(LITE || BED || /[?&]awake=1/.test(location.search));
@@ -233,7 +238,7 @@
      the operator's universe_names.json); for a body without one a generic trim runs here ("USW Pro Max 24" -> "USW 24",
      a "-a1b2" serial tail dropped). An IP- or MAC-only name has no short form: such a body is not labelled in the scene
      at all (its address is in the detail card). */
-  function isAddr(s) { return /^\d{1,3}(\.\d{1,3}){3}$/.test(s) || /^([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$/i.test(s); }
+  function isAddr(s) { return /^\d{1,3}(\.\d{1,3}){3}$/.test(s) || /^([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$/i.test(s) || (/^[0-9a-f:.]+$/i.test(s) && (s.match(/:/g) || []).length >= 2); }
   function clip(s, max) { s = String(s || ''); return s.length > max ? s.slice(0, max - 1) + '…' : s; }
   function shortText(s, max) {
     s = String(s || '').trim(); if (!s) return '';
@@ -245,7 +250,27 @@
              .replace(/^(.{3,}?)[-_][0-9a-f]{4,6}$/i, '$1');
     return clip(t || s, max || 16);
   }
-  function shortName(b) { return b ? (b.short ? clip(b.short, 18) : shortText(b.label || '')) : ''; }
+  /* the wall's word for a registry short (netscene.js cleanName): a raw hostname ("backup-runner", "zabbix-proxy")
+     reads as words ("Backup runner", "Zabbix proxy"), acronyms kept; a name somebody gave keeps its case */
+  var RAW_NAME = /^[a-z0-9]+([-_ ][a-z0-9]+)*$/, NAME_ACRO = { gpu: 'GPU', nas: 'NAS', nvr: 'NVR', udm: 'UDM', usw: 'USW', ai: 'AI', dns: 'DNS',
+    vpn: 'VPN', wan: 'WAN', lan: 'LAN', pve: 'PVE', 'sd-wan': 'SD-WAN', pbs: 'PBS', tv: 'TV', av: 'AV', ldap: 'LDAP', ha: 'HA', snmp: 'SNMP',
+    bgp: 'BGP', api: 'API', db: 'DB', gw: 'gateway', vm: 'VM', ups: 'UPS', nfs: 'NFS', ssh: 'SSH', idrac: 'iDRAC' };
+  function cleanName(s) {
+    s = String(s == null ? '' : s).trim().replace(/\s*#\d+$/, '');
+    if (!s || isAddr(s) || /^\d+\.\d+/.test(s)) return '';
+    if (s.indexOf(' ') < 0 && /\.\w+$/.test(s)) s = s.replace(/\..*$/, '');
+    if (!s || /\.\w+$/.test(s)) return '';
+    if (RAW_NAME.test(s)) s = s.split(/[-_ ]+/).map(function (w, i) { return NAME_ACRO[w] || (i === 0 ? w.charAt(0).toUpperCase() + w.slice(1) : w); }).join(' ');
+    return s;
+  }
+  // a name with no registry behind it (no /api/universe yet): the same trimming, minus a serial-number tail ("idrac-ABC1234")
+  function looseName(s, max) {
+    var t = cleanName(shortText(String(s || '').replace(/^(.{3,}?)[-_](?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{5,10}$/, '$1'), 40));
+    max = max || 16;
+    if (t.length > max && t.lastIndexOf(' ', max) >= 4) t = t.slice(0, t.lastIndexOf(' ', max));   // whole words, never "homeassistant-s…"
+    return clip(t, max);
+  }
+  function shortName(b) { return b ? (b.short ? clip(cleanName(b.short) || b.short, 18) : looseName(b.label || '', 16)) : ''; }
   var CAT_NAME = {}; CATS.forEach(function (k) { CAT_NAME[k] = ({ ai: 'AI', media: 'Media', network: 'Network', monitor: 'Monitoring', web: 'Web', infra: 'Infra' })[k] || (C.catName ? C.catName(k) : k); });
   // product copy for a wall name that arrives in ALL CAPS ("HOME · 29 DEVICES" -> "Home · 29 devices")
   function sentence(s) { s = String(s || '').trim(); if (s && s === s.toUpperCase() && /[A-Z]/.test(s)) { s = s.toLowerCase(); s = s.charAt(0).toUpperCase() + s.slice(1); } return s; }
@@ -458,12 +483,38 @@
      ACES filmic curve, then a saturation lift and a gentle S on the mid-tones (deep-sky photo contrast: a near-black but
      not crushed sky, colour that holds in the arms), a soft vignette, and a ~1/255 blue-noise-ish dither plus a whisper of
      luminance grain so the long smooth gradients of halos and haze never band on the 8-bit panel / a phone recording. */
-  var GRADE = { exp: HDR ? 1.2 : 1.45, sat: HDR ? 1.2 : 1.12, vig: HDR ? 0.24 : 0.3, grain: HDR ? 0.012 : 0, con: HDR ? 0.1 : 0 };
+  /* LOOK2: the hero galaxies "developed" like a deep-sky photograph instead of shown as the flat
+     plate. Full tier only (the HDR chain); LITE (8-bit) and nxflags `nolook2` compile none of it and draw exactly as before.
+       plate   (discGrade, raw branch) a contrast expansion on the light the plate emits (arm crests and knots climb into
+               HDR, the haze between the arms falls away), a vibrance lift, a compact nucleus several times brighter than
+               white with the tan bulge around it pulled DOWN (a gradient instead of one cream patch) and warmed to gold
+       bulge   (bulgeFS) the 3D bulge becomes a small hot nucleus in a faint golden body (it was a wide cream bell)
+       grade   (gradePass) the filmic curve keeps hue: a blend toward ACES applied to the brightest channel, so a golden core
+               stays golden and the arms keep their colour on the way up (per-channel ACES bleaches both to cream / mint);
+               a little more mid-tone S. The C8 shoulder, the vignette, grain and dither are untouched.
+     One shared set of uniforms (no per-frame work); NEXUS.look2(0|1) flips it live for same-instant A/B frames, and
+     nxflags l2g= l2sat= l2nuc= l2hue= ... tune it. */
+  var L2 = { on: (HDR && !NXF.nolook2) ? 1 : 0, piv: nxv('l2piv', 0.26), g: nxv('l2g', 0.7), kmax: nxv('l2kmax', 2.4), sat: nxv('l2sat', 1.45),
+             nuc: nxv('l2nuc', 3.0), nucR: nxv('l2nucr', 0.018), dip: nxv('l2dip', 0.55), dipR: nxv('l2dipr', 0.11), warm: nxv('l2warm', 0.58), warmR: nxv('l2warmr', 0.2), white: nxv('l2white', 0.78), csat: nxv('l2csat', 1.05),
+             hue: nxv('l2hue', 0.56), con: nxv('l2con', 0.18), halo: nxv('l2halo', 0.6), haze: nxv('l2haze', 0.6), hot: nxv('l2hot', 2.6), body: nxv('l2body', 0.22) };
+  var L2C = HDR && !NXF.nolook2;   // compiled in at all (U_L2 then switches it live)
+  /* block close-ups read saturated mint-teal under the full vibrance. The plate's vibrance eases from
+     L2.sat toward L2CL.sat as the camera closes in, keyed on its distance in plate radii (gal.dn: full close mix at d0, none
+     from d1), so the overview and host stops keep LOOK2's colour. nxflags l2clsat= l2cld0= l2cld1= tune it. */
+  var L2CL = { sat: nxv('l2clsat', 1.1), d0: nxv('l2cld0', 1.4), d1: nxv('l2cld1', 2.1) };
+  var U_L2CL = { value: L2CL.sat };
+  var U_L2 = { value: L2.on }, U_L2DEV = { value: new THREE.Vector4() }, U_L2NUC = { value: new THREE.Vector4() }, U_L2WARM = { value: new THREE.Vector4() }, U_L2BULGE = { value: new THREE.Vector2() };
+  function look2Sync() {
+    U_L2DEV.value.set(1 / L2.piv, L2.g, L2.kmax, L2.sat); U_L2NUC.value.set(L2.nuc, 1 / (L2.nucR * L2.nucR), L2.dip, 1 / (L2.dipR * L2.dipR));
+    U_L2WARM.value.set(L2.warm, 1 / (L2.warmR * L2.warmR), L2.white, L2.csat); U_L2BULGE.value.set(L2.body, L2.hot);
+  }
+  look2Sync();
+  var GRADE = { exp: HDR ? 1.2 : 1.45, sat: HDR ? 1.2 : 1.12, vig: HDR ? 0.24 : 0.3, grain: HDR ? 0.012 : 0, con: HDR ? (L2.on ? L2.con : 0.1) : 0 };
   var gradePass = new THREE.ShaderPass({
     uniforms: { tDiffuse: { value: null }, uExp: { value: GRADE.exp }, uSat: { value: GRADE.sat }, uVig: { value: GRADE.vig },
                 b1: { value: bloom.renderTargetsVertical[0].texture }, b2: { value: bloom.renderTargetsVertical[1].texture }, b3: { value: bloom.renderTargetsVertical[2].texture },
                 b4: { value: bloom.renderTargetsVertical[3].texture }, b5: { value: bloom.renderTargetsVertical[4].texture },
-                uF: { value: [0, 0, 0, 0, 0] }, uStr: { value: 1 }, uGrain: { value: GRADE.grain }, uCon: { value: GRADE.con }, uT: { value: 0 },
+                uF: { value: [0, 0, 0, 0, 0] }, uStr: { value: 1 }, uGrain: { value: GRADE.grain }, uCon: { value: GRADE.con }, uT: { value: 0 }, uHue: { value: L2.on ? L2.hue : 0 },
                 // blue-noise dither, wake reveal + core flash, the stream profile's test frame counter (fc=1)
                 tBN: { value: null }, uBN: { value: 0 }, uBNOff: { value: new THREE.Vector2() },
                 tRev: { value: null }, uRevTex: { value: 0 }, uRevOn: { value: 0 }, uRevP: { value: 1 }, uRevF: { value: 0.15 }, uAspect: { value: 16 / 9 },
@@ -472,7 +523,7 @@
     defines: HDR ? { NX_HDR: 1 } : {},
     vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
     fragmentShader: [
-      'uniform sampler2D tDiffuse, b1, b2, b3, b4, b5; uniform float uExp, uSat, uVig, uStr, uGrain, uCon, uT; uniform float uF[5]; varying vec2 vUv;',
+      'uniform sampler2D tDiffuse, b1, b2, b3, b4, b5; uniform float uExp, uSat, uVig, uStr, uGrain, uCon, uT, uHue; uniform float uF[5]; varying vec2 vUv;',
       'uniform sampler2D tBN, tRev, tFlash; uniform float uBN, uRevTex, uRevOn, uRevP, uRevF, uAspect, uFlashTex, uFc, uFcOn, uFcCell;',
       'uniform vec2 uBNOff; uniform vec4 uFlash, uFlashCell;',
       'vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0); }',
@@ -485,7 +536,16 @@
       '  vec4 bl = clamp(uStr * (uF[0]*texture2D(b1, vUv) + uF[1]*texture2D(b2, vUv) + uF[2]*texture2D(b3, vUv) + uF[3]*texture2D(b4, vUv) + uF[4]*texture2D(b5, vUv)), 0.0, 1.0);',
       '  vec3 c = min(texture2D(tDiffuse, vUv).rgb + bl.rgb * bl.a, 1.0) * uExp;',
       '#endif',
+      '#ifdef NX_HDR',
+      // LOOK2: hue-keeping filmic curve (ACES on the brightest channel, the colour scaled with it), blended with the per-channel
+      // curve - only up to ~1.2 scene-referred, gone by 3: a golden bulge and the arms keep their colour, while anything truly
+      // bright (a sun's disc, a nucleus, a PSF core) still burns out to white as it does in a photograph (at full range the
+      // suns became flat amber coins)
+      '  c = max(c, 0.0); float m0 = max(c.r, max(c.g, c.b));',
+      '  c = mix(aces(c), c * (aces(vec3(m0)).r / max(m0, 1e-4)), uHue * (1.0 - smoothstep(1.2, 3.0, m0)));',
+      '#else',
       '  c = aces(max(c, 0.0));',
+      '#endif',
       '  float l = dot(c, vec3(0.2126, 0.7152, 0.0722)); c = mix(vec3(l), c, uSat);',
       // mid-tone S (pivot ~0.4): arms and haze gain contrast, black and white points stay put
       '  c = clamp(c, 0.0, 1.0); c = mix(c, c * c * (3.0 - 2.0 * c), uCon);',
@@ -796,6 +856,46 @@
     });
     return (G2V2.map = out);
   }
+  /* PLATES v4: re-baked host plates with the nucleus IN the plate (gold bulge rising to a
+     compact white-hot core, deeper dust lanes, colour on the arms): discs[<key>].v4 in the manifest, preferred over
+     the v2 ONLY with nxflags platev4 or ?plates=v4 (opt-in: in same-frame A/B against v2 neither was a clear win at
+     every stop - the close-ups show more nuclear structure, the overview reads a touch yellower - so the default
+     look stays v2 and the default page loads no v4 bytes). Over a v4 plate LOOK2's shader nucleus, dip and
+     burn-out are off (uL2Bk: the plate carries them), the 3D bulge's hot term scaled by v4hot.
+     FG LAYER (full tier only; nxflags nofg drops it): v4.fg is a sparse plate of the galaxy's own young knots, drawn as a
+     second quad lifted off the disc (parallax on camera moves) and turning faster inside than outside (differential
+     rotation as two crossfaded flow phases, so it never winds up); a faint addition (fgw 0.35; fgsub= makes the plate give that light up under it: that showed dark rings, so 0).
+     LITE never loads it. */
+  var G2V4 = { map: null, used: [] };
+  function plateV4(m) {
+    if (G2V4.map) return G2V4.map;
+    var out = {}, dm = m && m.discs;
+    if (dm && (NXF.platev4 || /[?&]plates=v4\b/.test(location.search)) && !NXF.noplatev2) Object.keys(dm).forEach(function (k) {   // OPT-IN (nxflags platev4 or ?plates=v4): see the note above
+      var d = dm[k], v = d && typeof d === 'object' ? d.v4 : null;
+      if (v && typeof v.file === 'string' && typeof d.file === 'string') out[G2B + d.file.replace(/^\.\.\//, '')] = { file: G2B + v.file, fg: v.fg && typeof v.fg.file === 'string' ? G2B + v.fg.file : null };
+    });
+    return (G2V4.map = out);
+  }
+  var FGL = { on: (HDR && !NXF.nofg) ? 1 : 0, lift: nxv('fglift', 0.03), w: nxv('fgw', 0.35), sub: nxv('fgsub', 0), shear: nxv('fgshear', 0.03), per: nxv('fgper', 24), hot: nxv('v4hot', 0.75) };
+  var U_FGP = { value: new THREE.Vector4(FGL.sub, FGL.shear, FGL.per, FGL.w) };
+  /* the LOOK2 nucleus over a v4 plate: x = the radial (shader) nucleus kept, y = the dip kept, z = the plate-keyed HDR boost
+     (x uL2Nuc.x, from plate luminance 0.70 up), w = the radial burn-out kept; NEXUS.v4look({...}) retunes it live.
+     With the radial nucleus fully off the cores lost their glow at the wide shots, so part of it stays. */
+  var V4L = { nuc: nxv('v4nuc', 0.6), dip: nxv('v4dip', 0), hx: nxv('v4hx', 0.5), burn: nxv('v4burn', 1), hot: FGL.hot };
+  var U_V4 = { value: new THREE.Vector4(V4L.nuc, V4L.dip, V4L.hx, V4L.burn) };
+  /* ...and the mix it eases into as the camera closes on the galaxy (discTick's near, 0.05..0.5): no shader nucleus at all,
+     only the plate's own steep profile lifted into HDR, so a close-up shows the nuclear dust spiral running into a small
+     white-hot core instead of a round white disc. nxflags v4cnuc= v4chx= v4chot= */
+  var V4C = { nuc: nxv('v4cnuc', 0), dip: 0, hx: nxv('v4chx', 0.75), burn: 0, hot: nxv('v4chot', 0.5), d0: nxv('v4cd0', 1.3), d1: nxv('v4cd1', 2.6) };   // d0..d1: camera distance in plate radii (full close mix at d0)
+  var U_V4C = { value: new THREE.Vector4(V4C.nuc, V4C.dip, V4C.hx, V4C.burn) };   // x = what the plate gives up under the layer (0: the layer only adds), w = the layer's weight
+  var FG_GLSL = [
+    'uniform sampler2D fgMap; uniform vec4 uFg; uniform float uFgOn;',
+    'vec2 fgRot(vec2 p, float a){ float c = cos(a), s = sin(a); return vec2(c * p.x - s * p.y, s * p.x + c * p.y) + 0.5; }',
+    'vec3 fgFlow(vec2 uv, float t){ vec2 p = uv - 0.5; float dw = 1.0 / (length(p) * 2.0 + 0.12) - 0.893;',
+    '  float t1 = fract(t / uFg.z), t2 = fract(t1 + 0.5), w1 = 1.0 - abs(2.0 * t1 - 1.0);',
+    '  vec4 s1 = texture2D(fgMap, fgRot(p, uFg.y * (t1 - 0.5) * dw)), s2 = texture2D(fgMap, fgRot(p, uFg.y * (t2 - 0.5) * dw));',
+    '  return mix(s2.rgb * s2.a, s1.rgb * s1.a, w1); }',
+    'float fgDev(vec3 l, float on, vec4 dev){ return on > 0.5 ? min(pow(dot(l, vec3(0.2126, 0.7152, 0.0722)) * dev.x + 0.02, dev.y), dev.z) : 1.0; }'].join('\n');
   // a lone node wears the golden plate (the edge-on variant included)
   if (G2) NODES.forEach(function (nd, i) { var p = G2P.node[N_NODES === 1 ? 1 : i]; if (!p) return; nd.disc = p.file; nd.discRot = p.rot; nd.discFlip = false; nd.raw = true; nd.rot = 1; nd.edgeon = p.edgeon || null; });
   // the shared PSFs for the glare stars (mkGlare, below): materials made before they decode are pointed at them on arrival
@@ -1037,12 +1137,43 @@
     mat.userData.uCore = { value: bulgeTint(hex) }; mat.userData.uGain = { value: gain || 1.15 }; mat.userData.uRaw = { value: raw ? 1 : 0 };
     mat.onBeforeCompile = function (sh) {
       sh.uniforms.uCore = mat.userData.uCore; sh.uniforms.uGain = mat.userData.uGain; sh.uniforms.uRaw = mat.userData.uRaw;
-      sh.fragmentShader = 'uniform vec3 uCore; uniform float uGain; uniform float uRaw;\n' + sh.fragmentShader.replace('#include <map_fragment>', [
+      var l2 = L2C && raw;
+      if (l2) { sh.uniforms.uL2 = U_L2; sh.uniforms.uL2Dev = U_L2DEV; sh.uniforms.uL2Nuc = U_L2NUC; sh.uniforms.uL2Warm = U_L2WARM; sh.uniforms.uL2Rad = mat.userData.uL2Rad || (mat.userData.uL2Rad = { value: 1 });
+                sh.uniforms.uL2Bk = mat.userData.uL2Bk || (mat.userData.uL2Bk = { value: 0 }); sh.uniforms.uV4 = U_V4; sh.uniforms.uV4C = U_V4C; sh.uniforms.uV4N = mat.userData.uV4N || (mat.userData.uV4N = { value: 0 });
+                sh.uniforms.uL2ClS = U_L2CL; sh.uniforms.uL2Cl = mat.userData.uL2Cl || (mat.userData.uL2Cl = { value: 0 }); }
+      var fg = raw && FGL.on && !mat.userData.noFg;   // the v4 knot layer's subtraction (uFgOn = 0 until the layer is up)
+      if (fg) { mat.userData.fgMap = mat.userData.fgMap || { value: null }; mat.userData.uFgOn = mat.userData.uFgOn || { value: 0 };
+                sh.uniforms.fgMap = mat.userData.fgMap; sh.uniforms.uFgOn = mat.userData.uFgOn; sh.uniforms.uFg = U_FGP; sh.uniforms.uFgT = U_TIME; }
+      sh.fragmentShader = (l2 ? '#define NX_L2 1\nuniform float uL2, uL2Rad, uL2Bk, uV4N, uL2Cl, uL2ClS; uniform vec4 uL2Dev, uL2Nuc, uL2Warm, uV4, uV4C;\n' : '') +
+        (fg ? '#define NX_FG 1\nuniform float uFgT;\n' + FG_GLSL + '\n' : '') + 'uniform vec3 uCore; uniform float uGain; uniform float uRaw;\n' + sh.fragmentShader.replace('#include <map_fragment>', [
         '#ifdef USE_MAP',
         '  vec4 texelColor = texture2D( map, vUv ); texelColor = mapTexelToLinear( texelColor );',
         '  vec3 col;',
-        '  if (uRaw > 0.5) col = texelColor.rgb * uGain;',          // a shared plate: as rendered (galaxy2 manifest)
-        '  else {',
+        '  if (uRaw > 0.5) {',
+        '    col = texelColor.rgb * uGain;',          // a shared plate: as rendered (galaxy2 manifest)
+        '#ifdef NX_L2',
+        // LOOK2 development: la = the light this texel emits (rgb x a). k expands contrast about the pivot (capped), the
+        // colour is pushed away from its own grey, and the centre gets a compact HDR nucleus in a dimmed, warmed bulge.
+        '    float lr = dot(texelColor.rgb, vec3(0.2126, 0.7152, 0.0722));',
+        '    float k = min(pow(lr * texelColor.a * uL2Dev.x + 0.02, uL2Dev.y), uL2Dev.z);',
+        '    vec2 pq = (vUv - 0.5) * 2.0; float r2 = dot(pq, pq) * uL2Rad + (1.0 - uL2Rad) * 9.0;',
+        '    float wg = exp(-r2 * uL2Warm.y), ng = exp(-r2 * uL2Nuc.y);',
+        '    vec3 dv = max(mix(vec3(lr), texelColor.rgb, mix(mix(uL2Dev.w, uL2ClS, uL2Cl), uL2Warm.w, wg)), 0.0) * k;',   // the vibrance is for the arms; the bulge keeps its own gold
+        '    vec4 v4k = mix(vec4(1.0, 1.0, 0.0, 1.0), mix(uV4, uV4C, uV4N), uL2Bk);',   // over a v4 plate (it carries its own nucleus): the V4L mix
+        '    float hx = clamp((lr * texelColor.a - 0.7) / 0.23, 0.0, 1.0); hx *= hx * uL2Bk * wg;',   // v4: the HDR nucleus follows the plate's own baked profile
+        '    dv *= 1.0 + v4k.x * uL2Nuc.x * ng - v4k.y * uL2Nuc.z * exp(-r2 * uL2Nuc.w) + v4k.z * uL2Nuc.x * hx;',
+        '    dv *= mix(vec3(1.0), vec3(1.10, 0.92, 0.66), uL2Warm.x * wg);',
+        '    dv = mix(dv, dot(dv, vec3(0.2126, 0.7152, 0.0722)) * vec3(1.04, 0.99, 0.90), uL2Warm.z * min(1.0, ng * v4k.w + hx));',   // the nucleus itself burns out to warm white, never an orange coin
+        '    col = mix(col, dv * uGain, uL2);',
+        '#endif',
+        '#ifdef NX_FG',   // the light the lifted knot layer adds back (same flow, same development), taken out of the plate
+        '    if (uFgOn * uFg.x > 0.0) { vec3 fl = fgFlow(vUv, uFgT);',
+        '#ifdef NX_L2',
+        '      fl *= fgDev(fl, uL2, uL2Dev);',
+        '#endif',
+        '      col = max(col * texelColor.a - fl * (uFg.x * uGain), 0.0) / max(texelColor.a, 0.004); }',
+        '#endif',
+        '  } else {',
         '    vec3 tx = pow(max(texelColor.rgb, 0.0), vec3(1.2)) * uGain;',
         '    float rr = length(vUv - 0.5) * 2.0;',
         '    vec3 tint = mix(uCore, diffuse, smoothstep(0.04, 0.42, rr));',
@@ -1110,10 +1241,17 @@
      (HDR) so the filmic curve gives a white-hot middle in a golden body - the luminous bulge of a galaxy photo. Same
      uniform names as coreFS (the loop drives c1/c2/pulse/near/gain the same way). */
   var bulgeFS = [
-    'varying vec3 vN; varying vec3 vP; varying vec2 vUv; uniform vec3 c1; uniform vec3 c2; uniform float pulse; uniform float near; uniform float gain;',
+    'varying vec3 vN; varying vec3 vP; varying vec2 vUv; uniform vec3 c1; uniform vec3 c2; uniform float pulse; uniform float near; uniform float gain; uniform float uL2; uniform vec2 uL2B;',
     'void main(){ float f = abs(dot(normalize(vN), vec3(0.0, 0.0, 1.0)));',
     '  float body = pow(f, 3.2), hot = pow(f, 14.0);',
     '  vec3 col = mix(c2, c1, hot * 0.85 + 0.15 * body) * (0.5 * body + 1.6 * hot);',
+    // LOOK2 (over a developed plate): a small hot nucleus (f^40: half-light at 0.18 of the radius) in a faint golden body
+    /* f^40 at 2.6x white burned a flat white disc with a hard rim at the host close-up (everything inside
+       ~0.18 R clipped to the same white, then a fall to the body in ~0.1 R). The nucleus is now a cusp: an exponential core
+       (r0 0.06 R) over a softer bell, the same peak, so the tone curve sees a continuous gradient from a small white point
+       out into the gold. nxflags l2f40 = the f^40 nucleus (A/B). */
+    NXF.l2f40 ? '  if (uL2 > 0.5) { float f2 = f * f, f6 = f2 * f2 * f2, f40 = pow(f, 40.0); col = mix(c2, c1, f40) * (uL2B.x * f6 + uL2B.y * f40); }'
+              : '  if (uL2 > 0.5) { float f2 = f * f, f6 = f2 * f2 * f2, rr = sqrt(max(1.0 - f2, 0.0)), nu = 0.6 * exp(-rr / 0.06) + 0.4 * exp(-20.0 * rr * rr); col = mix(c2, c1, nu) * (uL2B.x * f6 + uL2B.y * nu); }',
     '  gl_FragColor = vec4(col * gain * (1.0 + pulse * 0.6) * (1.0 - 0.3 * near), 1.0); }'
   ].join('\n');
   // one GPU copy per disc file, however many galaxies wear it (growth reuses the two baked discs, rotated + re-tinted)
@@ -1128,6 +1266,16 @@
   function plateTex(file, cb) {
     if (!G2MAN) return discTex(file, cb);
     G2MAN.then(function (m) {
+      var v4 = plateV4(m)[file];
+      if (v4) {
+        var e4 = DISC_TEX[v4.file];
+        if (e4) { if (e4.t) cb(e4.t, v4); else e4.w.push(function (t) { cb(t, v4); }); return; }
+        e4 = DISC_TEX[v4.file] = { t: null, w: [function (t) { cb(t, v4); }] };
+        TEXL.load('/static/assets/' + v4.file, function (t) { t.anisotropy = MAX_ANISO; e4.t = t; G2V4.used.push(v4.file); e4.w.forEach(function (f) { f(t); }); e4.w = null; }, undefined, function () {
+          console.warn('nexus: v4 plate failed, keeping v2', v4.file); delete DISC_TEX[v4.file]; G2V4.map[file] = null; plateTex(file, cb);
+        });
+        return;
+      }
       var v2 = plateV2(m)[file]; if (!v2) return discTex(file, cb);
       var e = DISC_TEX[v2];
       if (e) { if (e.t) cb(e.t); else e.w.push(cb); return; }
@@ -1161,7 +1309,27 @@
     if (nd.discFlip) disc.scale.x = -1;
     // the dust lanes' absorption (laneMat): the same plane, drawn after the galaxy's own light, before its guest stars
     var lmat = laneMat(), lanes = new THREE.Mesh(LANE_GEO, lmat); lanes.rotation.copy(disc.rotation); lanes.scale.copy(disc.scale); lanes.renderOrder = 1; lanes.visible = false; G.add(lanes);
-    if (nd.disc && !NXF.nodisc) (nd.raw ? plateTex : discTex)(nd.disc, function (t) { discMat.map = t; discMat.needsUpdate = true; lmat.uniforms.map.value = laneMask(t); lanes.visible = !NXF.nolanes; });
+    var fgRef = { mesh: null };
+    if (nd.disc && !NXF.nodisc) (nd.raw ? plateTex : discTex)(nd.disc, function (t, v4) {
+      discMat.map = t; discMat.needsUpdate = true; lmat.uniforms.map.value = laneMask(t); lanes.visible = !NXF.nolanes;
+      if (v4) { fgRef.v4 = t; fgRef.file = nd.disc; fgRef.mat = discMat; }
+      if (v4 && discMat.userData.uL2Bk) discMat.userData.uL2Bk.value = 1;
+      if (v4 && nd.raw && !nd.hot && coreMatRef.m && coreMatRef.m.uniforms.uL2B) { fgRef.core = coreMatRef.m; fgRef.bulgeV4 = new THREE.Vector2(L2.body, L2.hot * V4L.hot); coreMatRef.m.uniforms.uL2B.value = fgRef.bulgeV4; }
+      if (v4 && v4.fg && FGL.on && !fgRef.mesh) loadTex(v4.fg, function (ft) {
+        if (fgRef.mesh) return;
+        var fm = new THREE.ShaderMaterial({ uniforms: { fgMap: { value: ft }, uFg: U_FGP, uFgOn: { value: 1 }, uFgT: U_TIME, uOp: { value: 0 }, uGain: discMat.userData.uGain, uL2: L2C ? U_L2 : { value: 0 }, uL2Dev: U_L2DEV },
+          vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+          fragmentShader: ['uniform float uFgT, uOp, uGain, uL2; uniform vec4 uL2Dev; varying vec2 vUv;', FG_GLSL,
+            'void main(){ vec3 l = fgFlow(vUv, uFgT); l *= fgDev(l, uL2, uL2Dev) * uFg.w * uGain * uOp;',
+            '  if (l.r + l.g + l.b < 0.0004) discard; gl_FragColor = vec4(l, 1.0); }'].join('\n'),
+          transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor, blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor });
+        var fmesh = new THREE.Mesh(new THREE.PlaneGeometry(600, 600), fm);
+        fmesh.position.z = FGL.lift * 300; fmesh.renderOrder = -1; fmesh.frustumCulled = false; fmesh.visible = false;   // local z of the disc = the galaxy's up
+        disc.add(fmesh); fgRef.mesh = fmesh;
+        discMat.userData.fgMap.value = ft; discMat.userData.uFgOn.value = 1;
+      });
+    });
+    var coreMatRef = { m: null };
     /* stellar populations (2026-10-08b; the 2026-10-07 "cooler, quieter dust" undone): the A/C arm stars (accent toward
        white with radius) plus what a deep exposure of a spiral shows - a warm, dense bulge population, pink HII knots and
        blue-white young clusters strung along the arms, and globular clusters scattered in a round halo above and below the
@@ -1204,7 +1372,7 @@
     /* nebula haze (A/C opacity restored: 0.07 -> 0.16): the inner seven as before, now with wispy cloud texture on the odd
        ones; plus an outer ring of five large faint clouds that carry the galaxy's glow out into the space around it, so a
        wide shot has the galaxies' own haze between them instead of black (docs/contracts.md) */
-    var hazeOut = [];
+    var hazeOut = [], hazeIn = [];
     for (var k = 0; k < (NXF.nohaze ? 7 : 12); k++) {
       var outer = k >= 7, kk = outer ? k - 7 : k;
       var sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: (k % 2 || outer) ? TEX_NEBS[k % 3] : TEX_NEB, color: acc.clone().lerp(new THREE.Color(k % 2 ? 0x6d2b79 : 0x1c3a5e), outer ? 0.35 : 0.5),
@@ -1212,6 +1380,7 @@
       var a = outer ? kk / 5 * TAU + 0.6 : kk / 7 * TAU, rr = outer ? 300 + RG() * 120 : 60 + kk * 28;
       sp.position.set(Math.cos(a) * rr, (RG() - 0.5) * (outer ? 60 : 20), Math.sin(a) * rr); var ss = outer ? 340 + RG() * 160 : 180 + kk * 40; sp.scale.set(ss, ss, 1); G.add(sp);
       if (outer) { sp.userData.op = sp.material.opacity; hazeOut.push(sp); }
+      else if (nd.raw) { sp.userData.op = sp.material.opacity; hazeIn.push(sp); if (L2.on) sp.material.opacity = sp.userData.op * L2.haze; }   // LOOK2: less veil over a developed plate
     }
     // core — mixPow lowered from 0.55: verified on screen that on a node with a lot of memory
     // in use (coreR is driven by it) 0.55 still let the near-white c1 dominate out past half
@@ -1233,8 +1402,9 @@
       // (over a shared plate, whose own core is white-hot by design, the bulge is a soft volume: gain 0.9, not 2.4)
       coreMat = new THREE.ShaderMaterial({ uniforms: coreUniforms(c1, nd.hot ? new THREE.Color(nd.hot) : new THREE.Color(1.0, 0.72, 0.4).lerp(acc, 0.3), 0.22, nd.raw ? (HDR ? 0.9 : 0.1) : 2.4, 0), vertexShader: coreVS, fragmentShader: bulgeFS,
                                            transparent: true, depthWrite: false, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor, blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor });
+      coreMat.uniforms.uL2 = (L2C && nd.raw && !nd.hot) ? U_L2 : { value: 0 }; coreMat.uniforms.uL2B = (nd.raw && !nd.hot) ? { value: U_L2BULGE.value } : U_L2BULGE;   // (its own uniform object over a plate: a v4 plate swaps in its value) LOOK2: the compact nucleus over a developed plate
     } else coreMat = new THREE.ShaderMaterial({ uniforms: coreUniforms(c1, acc.clone(), nd.hot ? 0.6 : 0.22, 1.6, 0), vertexShader: coreVS, fragmentShader: coreFS, transparent: true });
-    var core = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 4), coreMat); G.add(core);
+    var core = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 4), coreMat); G.add(core); coreMatRef.m = coreMat;
     var halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: TEX_GLOW, color: nd.hot ? new THREE.Color(nd.hot).lerp(acc, 0.25) : bulgeTint(nd.accent).lerp(acc, 0.45), transparent: true, opacity: 0.5, depthWrite: false, blending: THREE.AdditiveBlending })); G.add(halo);
     // a galaxy added at runtime (growth) gets no PointLight: a new light changes every lit program's light count, a
     // recompile hitch for nothing (no material on this page is lit by it); the loop writes the same fields either way
@@ -1255,13 +1425,14 @@
     var eo = null;
     if (nd.edgeon && !NXF.noedgeon) {
       var eoMat = discGrade(new THREE.MeshBasicMaterial({ map: null, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending, fog: false, side: THREE.DoubleSide, color: 0xffffff }), nd.accent, RAW_GAIN, true);
+      eoMat.userData.uL2Rad = { value: 0 };   // LOOK2: an edge-on plate is developed without the face-on nucleus terms
       eo = new THREE.Mesh(new THREE.PlaneGeometry(1, 0.25), eoMat); eo.renderOrder = -2; eo.visible = false; eo.frustumCulled = false; scene.add(eo);
       loadTex(nd.edgeon, function (t) { eoMat.map = t; eoMat.needsUpdate = true; });
     }
     if (HDR) guests.material.uniforms.uNF.value.set(30, 120);       // a star the camera flies past fades instead of filling the frame   // same zero-sphere trap as the comet pool; after the lane absorption (data stays bright)
     return { nd: nd, O: O, G: G, dust: dust, disc: disc, discMat: discMat, lanes: lanes, laneMat: lmat, core: core, coreMat: coreMat, halo: halo, light: light, ring: ring, ringT: 9, ringRed: 0, guests: guests, gg: gg,
              gp: gp, gc: gc, gs: gs, gcat: gcat, ggl: ggl, list: [], spin: 0.02, coreR: 22, world: O.position.clone(),
-             bulgeC2: nd.hot ? new THREE.Color(nd.hot) : new THREE.Color(1.0, 0.72, 0.4).lerp(acc, 0.3), hazeOut: hazeOut, eo: eo, eoK: 1, haloK: nd.raw ? 0.5 : 1, bulge: bulge };
+             bulgeC2: nd.hot ? new THREE.Color(nd.hot) : new THREE.Color(1.0, 0.72, 0.4).lerp(acc, 0.3), hazeOut: hazeOut, hazeIn: hazeIn, eo: eo, eoK: 1, haloK: nd.raw ? 0.5 : 1, bulge: bulge, l2: !!nd.raw && !nd.hot, fg: fgRef };
   }
   NODES.forEach(function (nd, i) { galaxies[nd.id] = buildGalaxy(nd); galaxies[nd.id].obIdx = i; });
   // discF: a disc whose texture lands after the reveal fades in over ~1 s instead of popping
@@ -1287,12 +1458,20 @@
          galaxy's own 3D stars carry it - otherwise a hugely magnified plate washed the frame grey */
       _eN.set(0, 1, 0).applyQuaternion(gal.O.quaternion); _eV.subVectors(cam.position, gal.world);
       var hh = Math.abs(_eV.dot(_eN)), ip = Math.sqrt(Math.max(0, _eV.lengthSq() - hh * hh)), Rg = 282 * (gal.nd.scale || 1);
+      gal.dn = _eV.length() / Rg;
+      if (gal.discMat.userData.uL2Cl) gal.discMat.userData.uL2Cl.value = smooth((L2CL.d1 - gal.dn) / (L2CL.d1 - L2CL.d0));
       inside = 1 - (1 - smooth((ip - 0.9 * Rg) / (0.6 * Rg))) * (1 - smooth(hh / (1.4 * Rg))); inside *= inside;
     }
     var base = (raw ? DISC_OP_RAW * (1 - 0.35 * near) * lerp(0.6, 1, gal.subjK) * inside : DISC_OP * (1 - 0.55 * near)) * f;
     gal.discMat.opacity = base * k;
     // a faded plate is not drawn at all (seen from inside a disc it covered the whole frame for nothing: +0.08 ms)
     gal.disc.visible = base * k > 0.003;
+    var fgm = gal.fg && gal.fg.mesh, v4n = gal.fg && gal.fg.v4 && gal.discMat.userData.uV4N;
+    if (v4n) {   // how close the camera is in units of this galaxy's plate radius (world distance misleads: the plates are scaled)
+      var dn = gal.dn != null ? gal.dn : 9, kn = smooth((V4C.d1 - dn) / (V4C.d1 - V4C.d0)); v4n.value = kn; gal.v4k = kn;
+      if (gal.fg.bulgeV4) gal.fg.bulgeV4.y = L2.hot * lerp(V4L.hot, V4C.hot, kn);
+    }
+    if (fgm) { fgm.material.uniforms.uOp.value = base * k; fgm.visible = FGL.on > 0 && !fgm.userData.ab && base * k > 0.003; }
     if (gal.eo) { gal.eo.material.opacity = base * (1 - k); gal.eo.visible = !!gal.eo.material.map && base * (1 - k) > 0.003 && gal.O.visible; }
     if (gal.laneMat) { gal.laneMat.uniforms.uK.value = LANE_K * f * k * (raw ? inside : 1) * (gal.O.visible ? 1 : 0); gal.lanes.visible = !!gal.laneMat.uniforms.map.value && !NXF.nolanes && gal.laneMat.uniforms.uK.value > 0.005; }
   }
@@ -1703,6 +1882,10 @@
      stars, its labels and its counts from the first document. Derived entries are cached per universe document. */
   // every guest of the estate: /api/all's, plus the universe-derived ones of any node /api/all does not list yet
   function allGuests() { var out = S.guests; NODES.forEach(function (n) { if (!n.gone && !S.guests.some(function (g) { return g.node === n.id; })) out = out.concat(guestsOf(n.id)); }); return out; }
+  // "0 / 0" before the guest feed has ever answered is no answer, not a count: callers show a dash instead
+  // a 0 is only a 0 once the Proxmox poller has answered (right after a Flask restart /api/all answers 200 with no nodes,
+  // which read as "0 / 0 services running")
+  function haveGuests(gl) { return !!((S.lastAll && S.warm) || (gl && gl.length)); }
   var GUESTS_U = { ver: -1, by: {} };
   function guestsOf(node) {
     var gl = S.guests.filter(function (g) { return g.node === node; });
@@ -1728,7 +1911,9 @@
     gal.list.forEach(function (g, i) {
       var p = guestUniPos(gal, g) || placeGuest(gal, i, n); gal.gp[i * 3] = p[0]; gal.gp[i * 3 + 1] = p[1]; gal.gp[i * 3 + 2] = p[2];
       var up = g.status === 'running';
-      c.setHex(up ? (CAT[g.cat] || CAT.infra) : 0xff5a6a); if (!up) c.multiplyScalar(0.45);
+      /* only a guest that is meant to be running (guestDown: the registry holds it offline) is red; one somebody
+         stopped is a dim grey star, as the legend's hollow "Stopped" */
+      c.setHex(up ? (CAT[g.cat] || CAT.infra) : guestDown(g) ? 0xff5a6a : 0x8a93a0); if (!up) c.multiplyScalar(0.45);
       gal.gc[i * 3] = c.r; gal.gc[i * 3 + 1] = c.g; gal.gc[i * 3 + 2] = c.b;
       var ram = Math.log2(1 + (g.maxmem || 0) / 1073741824);             // 0 .. ~7
       gal.gs[i] = up ? 7 + ram * 2.6 : 5;
@@ -2230,7 +2415,7 @@
        "Home 29"). Fallback when the system carries no count: sys:home bodies minus gateway / switches / APs. */
     var HF = UNI.frames['sys:home'], nb = HF && HF.sys && HF.sys.count != null ? +HF.sys.count : 0;
     if (!(HF && HF.sys && HF.sys.count != null)) Object.keys(UNI.recs).forEach(function (id) { var R = UNI.recs[id]; if (!R.b || R.b.system !== 'sys:home') return; var c = R.b['class']; if (c !== 'switch' && c !== 'ap' && c !== 'gateway') nb++; });
-    setLabelText(L_home, 'Home network · ' + nb, '');
+    setLabelText(L_home, 'Home network' + (nb ? ' · ' + nb : ''), '');      // a warming registry: no "· 0"
   }
   var _p = new THREE.Vector3(), _local = new THREE.Vector3();
   // write-then-read batching: a chapter/subject change can retext up to ~70 labels at once
@@ -2327,6 +2512,7 @@
     if (s !== labelFadeStr) { labelFadeStr = s; labelLayer.style.opacity = s; }
   }
   var LBL_K = 0.3;   // per-frame screen-position damping gain, recomputed from dt in labelsTick
+  var LBL_GLIDE_S = 0.8;   // a slot label that changes slot eases over to it (zero speed at both ends) instead of jumping
   // damped screen placement: a label follows its (already clash-resolved) target with a ~45ms
   // time constant, which kills the frame-to-frame sub-pixel shimmer the wall's 5 Hz prog ticks
   // put into the projection during sync travel. A jump larger than 220px (slot flip, reappear)
@@ -2484,6 +2670,9 @@
           okS = true; L._slot = sl; x = lx + hw / 2; y = ty0; bx = lx; by = ty0; placedPush(b1, b2, b3, b4);
         }
         if (!okS) { L._slot = null; hideLabel(L); hubLead(L, 0); continue; }
+        if (!L._vis) L._gt = 0;
+        else if (prev >= 0 && L._slot !== prev) { L._gx = L.sx - x; L._gy = L.sy - y; L._gt = LBL_GLIDE_S; }
+        if (L._gt > 0) { L._gt -= dt; var gs = Math.max(0, L._gt / LBL_GLIDE_S), gf = gs * gs * (3 - 2 * gs); x += L._gx * gf; y += L._gy * gf; }
         placeLabel(L, x, y);
         // a callout-ring slot gets its hairline leader from the star's edge to the nearest point of the drawn box
         if (L.slotR && L._slot >= 8) hubLead(L, 1, sx, sy, rpx * GLARE_K, L.sx - hw / 2, L.sy, hw, hh); else hubLead(L, 0);
@@ -2531,9 +2720,14 @@
         }
         L._homeT = homeOk ? (L._homeT || 0) + dt : 0;
         if (!shown) { hideLabel(L); continue; }
-        if (L.lead) { placeLabel(L, x, y); placeLeader(L, x0, y0, w, h); continue; }   // placed first so the leader sees the damped box position
+        /* a client chip that changes slot glides there like the hub labels (LBL_GLIDE_S, zero speed at both ends);
+           it used to step 25-45 px in one frame when its old slot started to clash */
+        if (!L._vis) L._gt = 0;
+        else if (first >= 0 && L._ci !== first) { L._gx = L.sx - x; L._gy = L.sy - y; L._gt = LBL_GLIDE_S; }
+        if (L._gt > 0) { L._gt -= dt; var gq = Math.max(0, L._gt / LBL_GLIDE_S), gw = gq * gq * (3 - 2 * gq); x += L._gx * gw; y += L._gy * gw; }
         var far = cam.position.distanceTo(L.pos) > 420;
         if (L._far !== far) { L._far = far; L.el.classList.toggle('far', far); }
+        if (L.lead) { placeLabel(L, x, y); placeLeader(L, x0, y0, w, h); continue; }   // placed first so the leader sees the damped box position
       } else {
         var inHud = y0 < topBand || y0 > botBand || (!SC.active && y0 > cY0 && y0 < cY1 && (x0 < cXL || x0 > cXR));
         // real measured width once available (post first setLabelText+flush); the halfW guess
@@ -2622,26 +2816,37 @@
   /* scene labels (§7): a short name on one line; state only when it IS the news (down / stopped / new / back). The
      colour carries status only (critical for down / stopped); category and class live on the body itself. */
   var DOWN_INK = '#e5848a';
+  /* a guest's on-screen name is the registry's short name in the wall's words ("PBS", "Dashboard", "Backup runner"), never
+     Proxmox's raw hostname clipped mid-word ("proxmox-backup-…"); a guest nobody named reads as the registry's "VM" */
+  function guestName(g, GR) {
+    GR = GR || (g._uid && UNI.recs[g._uid]);
+    var nm = GR && GR.b ? (GR.b.anon && GR.b.label ? GR.b.label : shortName(GR.b)) : looseName(g.name, 16);
+    return nm || looseName(g.name, 16) || (g.type === 'qemu' ? 'VM' : 'Container');
+  }
   function setGuestLabel(L, g) {
     L.on = true; L.mode = 'guest'; L.frame = galaxies[g.node].G; L.local = g._pos; L.rec = null; L.guest = g;
-    var up = g.status === 'running';
-    setLabelText(L, clip(g.name, 16) + (up ? '' : ' · stopped'), '');
-    L.el.classList.toggle('down', !up);
-    var GR = g._uid && UNI.recs[g._uid]; labTag(L, GR && GR.b && GR.b.lab);
+    var up = g.status === 'running', GR = g._uid && UNI.recs[g._uid];
+    var dn = !up && guestDown(g, GR);
+    setLabelText(L, guestName(g, GR) + (up ? '' : dn ? ' · down' : ' · stopped'), '');
+    L.el.classList.toggle('down', dn); L.el.classList.toggle('stopped', !up && !dn);
+    labTag(L, GR && GR.b && GR.b.lab);
   }
   /* registry down_why (2026-10-09, optional): offline | stopped | gone. Only OFFLINE is an outage (red "down"); a stopped guest
      or a device not seen for a long time reads muted ("stopped" / "not seen"), never red. Without the field every down
      body counts as offline (as before). */
-  function bodyOffline(b) { return !!b && b.status === 'down' && (!b.down_why || b.down_why === 'offline'); }
+  function bodyOffline(b) { return !!b && b.status === 'down' && !b.lab && (!b.down_why || b.down_why === 'offline'); }   // lab gear is never an outage (§9.3, as the wall and /api/tour)
+  /* a stopped guest is an outage only when it is meant to be running: the registry holds its body offline (down_why offline,
+     or down with no reason, as tour.build_problems). Unknown to the registry = stopped, calm. */
+  function guestDown(g, GR) { GR = GR || (g && g._uid && UNI.recs[g._uid]); return !!(GR && GR.b && bodyOffline(GR.b)); }
   function downTag(b) { return !b || b.status !== 'down' ? '' : b.down_why === 'stopped' ? ' · stopped' : b.down_why === 'gone' ? ' · not seen' : ' · down'; }
   // a universe body (device or guest-by-record): its short name, plus its state when that is the news
   function setDevLabel(L, R) {
-    if (R.role === 'guest' && R.guest && R.guest._pos) { setGuestLabel(L, R.guest); if (R.ev === 'new' && SIM_T - R.evT < 600) setLabelText(L, clip(R.guest.name, 16) + ' · new', ''); return; }
+    if (R.role === 'guest' && R.guest && R.guest._pos) { setGuestLabel(L, R.guest); if (R.ev === 'new' && SIM_T - R.evT < 600) setLabelText(L, guestName(R.guest, R) + ' · new', ''); return; }
     L.on = true; L.mode = 'dev'; L.rec = R; L.guest = null;
     var b = R.b, fresh = SIM_T - R.evT < 600, dn = b.status === 'down';
     var tag = dn ? downTag(b) : (fresh && R.ev === 'new') ? ' · new' : (fresh && R.ev === 'up') ? ' · back' : '';
     setLabelText(L, (shortName(b) || cap1(String(b['class'] || 'device').replace('_', ' '))) + tag, '');
-    L.el.classList.toggle('down', bodyOffline(b)); labTag(L, b.lab);
+    L.el.classList.toggle('down', bodyOffline(b)); L.el.classList.remove('stopped'); labTag(L, b.lab);
   }
   function agoStr(ts) { var a = Math.max(0, Date.now() / 1000 - (+ts || 0)); return a < 3600 ? Math.round(a / 60) + ' min ago' : a < 86400 ? Math.round(a / 3600) + ' h ago' : Math.round(a / 86400) + ' d ago'; }
   // a system's product name: `short` / its registry label, sentence case ("Remote site", "Branch site")
@@ -2665,7 +2870,7 @@
     var c = m.client, cm = c.meta || {};
     /* 2026-09-14: category + dormancy come from the classifier; a sleeping client says so
        instead of claiming 0 b/s, and takes the category hue the moon itself wears */
-    setLabelText(L, shortText(c.label || c.id) || 'Client', '');
+    setLabelText(L, looseName(c.label, 16), '');
     L.el.style.color = cm.offline ? '#8b949e' : '';
   }
   // which entities get a label right now, per the current subject (director state)
@@ -2719,7 +2924,11 @@
       else if (ER && ER.role === 'dev' && named(ER)) place([ER], setDevLabel);
     } else if (LABEL.mode === 'fabric' || LABEL.mode === 'wired' || LABEL.mode === 'ap') {
       var wantKind = LABEL.mode === 'fabric' ? null : fabKindOf(LABEL.id);
-      place(moonState.filter(function (m) { return !wantKind || m.kind === wantKind; }), setClientLabel);
+      /* no registry (/api/universe failed at load): the same few-names budget as the universe stops - the busiest named
+         clients, never a raw id, an address or a wall of "Client" */
+      var mo = moonState.filter(function (m) { return (!wantKind || m.kind === wantKind) && !!looseName(m.client.label, 16); });
+      mo.sort(function (a, b) { var ca = a.client, cb = b.client; return ((+cb.rx || 0) + (+cb.tx || 0)) - ((+ca.rx || 0) + (+ca.tx || 0)); });
+      place(mo.slice(0, 6), setClientLabel);
     }
     for (; i < pool.length; i++) pool[i].on = false;
     flushLabelMeasure();
@@ -3277,7 +3486,7 @@
                hubs: [], nSeat: 6, secs: [], secState: {}, colW: 0.1, colWT: 0.1, ver: 0, hubMesh: {} };
   var SHELL_ORDER = [1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 3, 4, 0];
   var SHELL_NAME = { 0: 'Core', 1: 'Network', 2: 'Servers', 3: 'Containers', 4: 'VMs', 5: 'Computers', 6: 'Phones', 7: 'TV & AV', 8: 'Smart home',
-                     9: 'Appliances', 10: 'Printers', 11: 'Cameras', 12: 'Unknown' };
+                     9: 'Appliances', 10: 'Printers', 11: 'Cameras', 12: 'Other' };
   function isNetF(F) { return !!F && (F.kind === 'network' || F.kind === 'clients'); }
   function ordKey(R) { return ((R.F && R.F.sys && R.F.sys.slot) || 0) * 1e8 + (R.b.shell | 0) * 1e5 + (R.b.slot | 0); }
   function recOf(id) { return id ? (UNI.recs[id] || UNI.recs[UNI.byTopo[id]]) : null; }
@@ -4455,8 +4664,8 @@
   }
   function dcGuest(g) {
     var R = g._uid && UNI.recs[g._uid], m = (R && R.b.m) || {}, up = g.status === 'running';
-    return { title: g.name, meta: (g.type === 'qemu' ? 'VM ' : 'Container ') + g.id, rows: [
-      ['Status', up ? 'Running' : esc(cap1(g.status || 'stopped')), up ? '' : 'crit'], ['Node', esc(nodeName(g.node))], ['Category', esc(CAT_NAME[g.cat] || g.cat || '')],
+    return { title: guestName(g), meta: (g.type === 'qemu' ? 'VM ' : 'Container ') + g.id, rows: [
+      ['Status', up ? 'Running' : guestDown(g, R) ? 'Down' : esc(cap1(g.status || 'stopped')), up || !guestDown(g, R) ? '' : 'crit'], ['Node', esc(nodeName(g.node))], ['Category', esc(CAT_NAME[g.cat] || g.cat || '')],
       ['CPU', (g.cpu || 0).toFixed(0) + unit('%')], ['Memory', ((g.mem || 0) / 1073741824).toFixed(1) + ' / ' + fmtGB(g.maxmem || 0) + unit(' GB')],
       ['IP', esc(m.ip || '')], ['Traffic', dcRate(m)], ['Latency', m.rtt_ms != null ? (+m.rtt_ms).toFixed(1) + unit(' ms') : '']] };
   }
@@ -4606,13 +4815,17 @@
      the n = 2 case now (it used to be a fixed 70%-of-width rule that left the frame's corners and bottom empty), and a new
      Proxmox galaxy re-frames it: the hold eases toward the refitted pose (overviewTrack), never a jump. */
   var OV_SAFE = [-0.66, 0.66, -0.74, 0.78];
+  /* the portrait reel (?reel=1&aspect=9x16 in a 1080x1920 window): fitting the side-by-side galaxies into a frame this narrow
+     left the estate a thin strip across the middle third. Here the outer galaxies may run off the sides (the cores stay
+     in), so the estate fills the height between the clock row and the caption block. Landscape never reads this. */
+  var OV_SAFE_916 = [-1.18, 1.18, -0.36, 0.56];
   function overviewShot() {
     var sp = [];
     // a galaxy is a tilted disc: it projects about 0.6 of its radius vertically from this elevation
     NODES.forEach(function (nd) { if (nd.gone) return; var g = galaxies[nd.id], r = (GAL_ENVELOPE_R * 0.86 + g.coreR) * (nd.scale || 1); sp.push({ c: g.world, r: r, ry: r * 0.62 }); });
     sp.push({ c: NET_C, r: NETD.R_LBL + 10 });
     if (UNI.on) uniSites().forEach(function (F) { sp.push({ c: F.center, r: F.rOut + 30 }); });
-    return fitView(sp, _ovDir, OV_SAFE);
+    return fitView(sp, _ovDir, REEL && REEL.tall ? OV_SAFE_916 : OV_SAFE);
   }
   /* holding on an overview: the held pose follows the refitted one (a galaxy joined, a site grew) through a critically damped
      spring (omega 1.5 /s: settles in ~3 s, starts and ends with zero velocity - no jump, no snap at the start); the target is
@@ -4912,14 +5125,27 @@
      (§8a), the subject near the frame centre so a 9:16 centre crop still holds it (§9.4). The caption becomes the aspect
      card: name + one row of up to 4 facts. /api/tour missing (404) or an unknown key: the estate wide shot and the wall's
      stop name - never an error, never a stall. */
-  var TOUR = { ok: false, aspects: {}, problems: null, ts: 0 };
+  /* ONE source for every count on both screens: the server's /api/tour problem list. Both pages fetch it
+     on the same wall-clock beat (TOUR_SYNC_MS, TOUR_SYNC_OFF_MS; tour.py builds one body per 5 s slot), so they read the same
+     answer within the same second. A failed poll keeps the last answer and its age: past TOUR_STALE_S it is shown as
+     stale ("Last checked 31 s ago"), never swapped for a list of our own (that list was the 5 -> 2 drop mid-outage).
+     Only a 404 (an old backend without /api/tour) falls back to the Zabbix rules below. The aspects keep their 120 s. */
+  var TOUR_SYNC_MS = 10000, TOUR_SYNC_OFF_MS = 1500, TOUR_STALE_S = 25;
+  var TOUR = { ok: false, aspects: {}, problems: null, feeds: null, ts: 0, pAt: 0, gone: false, timer: 0 };
   function pollTour() {
+    clearTimeout(TOUR.timer);
+    var now = Date.now(); TOUR.timer = setTimeout(pollTour, TOUR_SYNC_MS - ((now - TOUR_SYNC_OFF_MS) % TOUR_SYNC_MS + TOUR_SYNC_MS) % TOUR_SYNC_MS);
     if (!live()) return;
-    fetch('/api/tour', { cache: 'no-store' }).then(function (r) { if (!r.ok) throw new Error('tour ' + r.status); return r.json(); }).then(function (d) {
+    fetch('/api/tour', { cache: 'no-store' }).then(function (r) { if (r.status === 404) { TOUR.gone = true; throw new Error('tour 404'); } if (!r.ok) throw new Error('tour ' + r.status); return r.json(); }).then(function (d) {
       var m = {}; ((d && d.aspects) || []).forEach(function (a) { if (a && typeof a.key === 'string' && a.key.indexOf('asp:') === 0) m[a.key] = a; });
-      TOUR.ok = true; TOUR.aspects = m; TOUR.problems = d && Array.isArray(d.problems) ? d.problems : null; TOUR.ts = Date.now();
+      TOUR.ok = true; TOUR.gone = false; TOUR.aspects = m; TOUR.ts = Date.now();
+      if (d && Array.isArray(d.problems)) { TOUR.problems = d.problems; TOUR.feeds = d.feeds || null; TOUR.pAt = TOUR.ts; }
       alertRefresh(); statusRender();
-    }).catch(function () { if (!TOUR.ts || Date.now() - TOUR.ts > 120000) { TOUR.ok = false; TOUR.aspects = {}; TOUR.problems = null; } });
+    }).catch(function () {
+      if (!TOUR.ts || Date.now() - TOUR.ts > 120000) { TOUR.ok = false; TOUR.aspects = {}; }
+      if (TOUR.gone) { TOUR.problems = null; TOUR.pAt = 0; }
+      alertRefresh(); statusRender();
+    });
   }
   function aspOf(key) { return (key && TOUR.aspects[key]) || null; }
   function aspRec(a) { return a && a.anchor ? (UNI.recs[a.anchor] || null) : null; }
@@ -5104,8 +5330,10 @@
       case 'asp':
         var asp = aspOf(subj.id); return asp ? aspFacts(asp) : '';
       case 'over':
-        var ag = allGuests(); return ag.filter(running).length + ' / ' + ag.length + ' services running' + (UNI.on && UNI.counts ? ' · ' + (UNI.counts.total || 0) + ' devices' : '');
+        var ag = allGuests(), dv = UNI.on && UNI.counts && UNI.counts.total ? UNI.counts.total + ' devices' : '';
+        return haveGuests(ag) ? ag.filter(running).length + ' / ' + ag.length + ' services running' + (dv ? ' · ' + dv : '') : dv || 'Waiting for data';
       case 'wan':
+        if (!S.topoWarm) return 'Waiting for data';
         return fmtBps(FAM.wan_in.bps) + ' in · ' + fmtBps(FAM.wan_out.bps) + ' out' + (S.unifi && S.unifi.latency != null ? ' · ' + S.unifi.latency + ' ms' : '');
       case 'edge':
         return (edgeInfo.audience ? plural(edgeInfo.viewers, 'viewer') + ' · ' : '') + pluralX(edgeInfo.pops.length, 'PoP', 'PoPs') + ' · ' + Math.round(edgeInfo.rpm) + ' req/min';
@@ -5113,27 +5341,32 @@
         return edgeInfo.audience ? plural(edgeInfo.viewers, 'viewer') + ' now · ' + edgeInfo.viewers1h + ' this hour' : 'Audience feed unavailable';
       case 'fabric':
         if (UNI.on) {
-          var nsw = 0, nap = 0, hdn = 0; NETD.hubs.forEach(function (H) { if (H.b['class'] === 'ap') nap++; else nsw++; if (bodyOffline(H.b)) hdn++; });
+          var nsw = 0, nap = 0, hdn = 0; NETD.hubs.forEach(function (H) { if (H.b['class'] === 'ap') nap++; else nsw++; });
+          if (!nsw && !nap) return 'Waiting for data';                 // a warming registry: no "0 switches · all up"
+          // down = every offline body of the core (the strip counts a mesh node there too), not the hubs alone
+          Object.keys(UNI.recs).forEach(function (id) { var R = UNI.recs[id]; if (bodyOffline(R.b) && (R.net && R.net.kind === 'hub' || R.F && R.F.kind === 'network')) hdn++; });
           return pluralX(nsw, 'switch', 'switches') + ' · ' + pluralX(nap, 'access point', 'access points') + (hdn ? ' · ' + hdn + ' down' : ' · all up');
         }
         return moonState.length + ' clients';
       case 'sys':
         var F = UNI.frames[subj.id]; if (!F) return '';
         if (F.kind === 'galaxy') return subFor({ kind: 'host', node: F.sys._node });
-        var c = sysCount(F); return plural(c.n, 'device') + (c.dn ? ' · ' + c.dn + ' down' : ' · all up');
+        var c = sysCount(F); return !c.n ? 'Waiting for data' : plural(c.n, 'device') + (c.dn ? ' · ' + c.dn + ' down' : ' · all up');
       case 'wired': case 'ap':
         if (UNI.on) {
           var home = UNI.frames[UNI.netClients];
-          if (home && (home.sys.topo === subj.id || home.sys.anchor === subj.id)) { var hc = sysCount(home); return plural(hc.n, 'device') + (hc.dn ? ' · ' + hc.dn + ' down' : ' · all up'); }
+          if (home && (home.sys.topo === subj.id || home.sys.anchor === subj.id)) { var hc = sysCount(home); return !hc.n ? 'Waiting for data' : plural(hc.n, 'device') + (hc.dn ? ' · ' + hc.dn + ' down' : ' · all up'); }
           var kids = uniChildren(subj.id), kd = kids.filter(function (r) { return bodyOffline(r.b); }).length;
           return plural(kids.length, 'device') + (kd ? ' · ' + kd + ' down' : '');
         }
         return moonState.filter(function (m) { return m.kind === fabKindOf(subj.id); }).length + ' clients';
       case 'host':
         var gl = guestsOf(subj.node), nd = S.nodes.filter(function (n) { return n.node === subj.node; })[0] || {};
+        if (!haveGuests(gl)) return 'Waiting for data';
         return gl.filter(running).length + ' / ' + plural(gl.length, 'guest') + ' running' + (nd.cpu != null ? ' · CPU ' + (+nd.cpu).toFixed(0) + '%' : '');
       case 'blk':
         var gl2 = guestsOf(subj.node).filter(function (g) { return g.cat === subj.cat; });
+        if (!haveGuests(gl2)) return 'Waiting for data';
         return gl2.filter(running).length + ' / ' + plural(gl2.length, 'guest') + ' running';
       case 'threat':
         return '';
@@ -5266,9 +5499,18 @@
     lift = lift == null ? 1 : lift;
     leg.move = MOVES[move] ? move : null; leg.dir = dir === -1 ? -1 : 1; leg.hub = !!hub;
     var len = from.pos.distanceTo(to.pos); leg.len = len;
+    /* scale-aware ends. A leg that leaves (or lands on) a shot far closer than the leg is long used to
+       blow the picture out in its first 0.3 s (stream ride -> a galaxy: stars to a wide field in ten frames, the
+       300+ deg/s CAMQ peaks). g0 / g1 (0..1) steepen the ease at that end only: 0 below 8x, full from 64x. */
+    var r0 = Math.max(1, from.pos.distanceTo(from.look)), r1 = Math.max(1, to.pos.distanceTo(to.look));
+    leg.g0 = clamp(Math.log(len / (8 * r0)) / 2.08, 0, 1); leg.g1 = clamp(Math.log(len / (8 * r1)) / 2.08, 0, 1);
     if (hub && leg.move !== 'dive') {
       leg.cp.copy(from.pos).add(to.pos).multiplyScalar(-0.5).addScaledVector(hub.pos, 2);
       leg.cl.copy(from.look).add(to.look).multiplyScalar(-0.5).addScaledVector(hub.look, 2);
+      /* a leg bent through the hub travels far more than its chord (most of all in the portrait reel, where the
+         overview sits far back): gate the scale-aware ends on the path's end tangents, 2 |cp - p|, not on the chord */
+      leg.g0 = clamp(Math.log(Math.max(len, 2 * from.pos.distanceTo(leg.cp)) / (8 * r0)) / 2.08, 0, 1);
+      leg.g1 = clamp(Math.log(Math.max(len, 2 * to.pos.distanceTo(leg.cp)) / (8 * r1)) / 2.08, 0, 1);
     } else {
       leg.cp.copy(from.pos).add(to.pos).multiplyScalar(0.5); leg.cp.y += lift * Math.min(len * 0.28, 220);
       leg.cl.copy(from.look).add(to.look).multiplyScalar(0.5); leg.cl.y += lift * Math.min(len * 0.05, 36);
@@ -5285,7 +5527,9 @@
         var d0 = Math.atan2(tz, tx) - Math.atan2(fz, fx); d0 = ((d0 + Math.PI) % TAU + TAU) % TAU - Math.PI;
         var want = -leg.dir;                                                // +1 = counter-clockwise seen from above
         if (d0 * want < 0) d0 += want * TAU;
-        if (Math.abs(d0) > 1.45 * Math.PI) d0 -= Math.sign(d0) * TAU;          // never more than ~260 deg: go the short way
+        /* never more than ~260 deg, and never more than the leg has time for: 90 deg per second of leg
+           (144 deg on a 1-bar leg - a forced 260 deg sweep in 1.6 s peaked near 300 deg/s of pan). Else the short way. */
+        if (Math.abs(d0) > Math.min(1.45 * Math.PI, 0.5 * Math.PI * LEG_T)) d0 -= Math.sign(d0) * TAU;
         leg.dsign = d0 >= 0 ? 1 : -1;                                        // the sweep's sense, re-applied every frame (the target tracks)
         leg.osh = Math.abs(d0) < Math.PI / 2 ? 0.3 * leg.dsign : 0;          // a short sweep still gets a visible swing
         return;
@@ -5303,10 +5547,14 @@
       leg.cl.copy(from.look).add(to.look).multiplyScalar(0.5).lerp(ov, 0.45);
     }
   }
-  function moveRamp(raw) { var w = raw + 0.25 * raw * (1 - raw); return smootherstep(w); }
+  /* the ramp is a smoothstep of the same skewed parameter (was a smootherstep: ~0.25 s of dead time at
+     the start of a 1-bar leg, then a peak of 2x the mean speed; now 1.6x, still zero velocity at both ends and the
+     same longer landing). LEG_T = the duration (s) of the leg being set up, for the sweep cap in legSetup. */
+  var LEG_T = 2.6;
+  function moveRamp(raw) { var w = raw + 0.25 * raw * (1 - raw); return w * w * (3 - 2 * w); }
   // raw is the UNEASED 0..1 leg progress; writes straight into the shared camPos/camLook, no allocation
   function travelLerp(from, to, raw, leg) {
-    var mv = leg.move, e = mv ? moveRamp(raw) : smootherstep(raw), a, b, c;
+    var mv = leg.move, e = mv ? moveRamp(raw) : raw * raw * (3 - 2 * raw), a, b, c;
     leg.roll = 0;
     if (mv === 'slingshot' || mv === 'orbit') {
       var fx = from.pos.x - to.look.x, fz = from.pos.z - to.look.z, tx = to.pos.x - to.look.x, tz = to.pos.z - to.look.z;
@@ -5318,29 +5566,64 @@
       if (mv === 'orbit') { rr *= 1 + 0.3 * sn; yy += sn * 0.5 * rt0; }       // rise and pull out over the system
       else { rr *= 1 - 0.2 * sn; yy += sn * 0.04 * rr; }                       // dip in close past the core
       camPos.set(to.look.x + Math.cos(ang) * rr, to.look.y + yy, to.look.z + Math.sin(ang) * rr);
-      var eg = smootherstep(Math.min(1, (raw + 0.25 * raw * (1 - raw)) / 0.72));
+      var eg = Math.min(1, (raw + 0.25 * raw * (1 - raw)) / 0.8); eg = eg * eg * (3 - 2 * eg);
       camLook.copy(from.look).lerp(to.look, eg);
       return;
     }
-    if (mv === 'dive') {
+    if (leg.g0 > 0 || leg.g1 > 0) e = (1 - e) * Math.pow(e, 1 + leg.g0) + e * (1 - Math.pow(1 - e, 1 + leg.g1));
+    legGeom(from, to, e, leg, camPos, camLook);
+    var s1 = Math.sin(Math.PI * e);
+    if (mv === 'swoop') leg.roll = leg.dir * 0.03 * s1;
+    else if (mv === 'dolly') leg.roll = leg.dir * 0.045 * s1;
+    else if (mv === 'reveal') leg.roll = leg.dir * 0.04 * s1;
+    gazeTurn(from, to, e, leg);
+  }
+  // the leg's path at eased progress e: camera position on its Bezier, look point on its own (no allocation)
+  function legGeom(from, to, e, leg, P, L) {
+    var a, b, c;
+    if (leg.move === 'dive') {
       var u = 1 - e, k0 = u * u * u, k1 = 3 * u * u * e, k2 = 3 * u * e * e, k3 = e * e * e;
-      camPos.copy(from.pos).multiplyScalar(k0).addScaledVector(leg.c1, k1).addScaledVector(leg.c2, k2).addScaledVector(to.pos, k3);
+      P.copy(from.pos).multiplyScalar(k0).addScaledVector(leg.c1, k1).addScaledVector(leg.c2, k2).addScaledVector(to.pos, k3);
       a = u * u; b = 2 * u * e; c = e * e;
-      camLook.copy(from.look).multiplyScalar(a).addScaledVector(leg.cl, b).addScaledVector(to.look, c);
+      L.copy(from.look).multiplyScalar(a).addScaledVector(leg.cl, b).addScaledVector(to.look, c);
       return;
     }
     a = (1 - e) * (1 - e); b = 2 * (1 - e) * e; c = e * e;
-    camPos.copy(from.pos).multiplyScalar(a).addScaledVector(leg.cp, b).addScaledVector(to.pos, c);
-    camLook.copy(from.look).multiplyScalar(a).addScaledVector(leg.cl, b).addScaledVector(to.look, c);
-    var s1 = Math.sin(Math.PI * e);
-    if (mv === 'swoop') {
+    P.copy(from.pos).multiplyScalar(a).addScaledVector(leg.cp, b).addScaledVector(to.pos, c);
+    L.copy(from.look).multiplyScalar(a).addScaledVector(leg.cl, b).addScaledVector(to.look, c);
+    if (leg.move === 'swoop') {
       // the late azimuth overshoot about the subject: sin^2 * e peaks ~2/3 through and leaves with zero slope
-      var os = -leg.dir * 0.14 * s1 * s1 * e, co = Math.cos(os), si = Math.sin(os);
-      _mv.subVectors(camPos, to.look); var x = _mv.x, z = _mv.z; _mv.x = x * co - z * si; _mv.z = x * si + z * co;
-      camPos.copy(to.look).add(_mv);
-      leg.roll = leg.dir * 0.03 * s1;
-    } else if (mv === 'dolly') leg.roll = leg.dir * 0.045 * s1;
-    else if (mv === 'reveal') leg.roll = leg.dir * 0.04 * s1;
+      var s1 = Math.sin(Math.PI * e), os = -leg.dir * 0.14 * s1 * s1 * e, co = Math.cos(os), si = Math.sin(os);
+      _mv.subVectors(P, to.look); var x = _mv.x, z = _mv.z; _mv.x = x * co - z * si; _mv.z = x * si + z * co;
+      P.copy(to.look).add(_mv);
+    }
+  }
+  /* the gaze turns in DIRECTION space. The look point used to ride its own Bezier, so leaving a close
+     shot (the camera 250-350 units from its subject) for a look point 1000+ units away swung the view 200-340 deg/s in the
+     first 0.1-0.4 s of the leg (Wi-Fi -> wired, every leg out through the overview) and almost not at all later. Now the
+     view direction follows a curve through three directions on the unit sphere - the start view, the path's own view at
+     mid-leg (so the overview / hub / estate-centre composition of the middle of the leg is unchanged) and the end view -
+     on the same eased progress as the camera, and the look point keeps the path's own distance. Both ends are exact
+     (from.look at e = 0, to.look at e = 1) with zero angular velocity. A near-reversal (the curve passing close to the
+     sphere's centre) fades back to the old look point. NEXUS.GAZE.on = false restores the old gaze (QA). */
+  var _gz0 = new THREE.Vector3(), _gz1 = new THREE.Vector3(), _gzM = new THREE.Vector3(), _gzP = new THREE.Vector3(), _gzL = new THREE.Vector3();
+  var GAZE = { on: true };
+  function gazeTurn(from, to, e, leg) {
+    if (!GAZE.on || e <= 0 || e >= 1) return;
+    _gz0.subVectors(from.look, from.pos); _gz1.subVectors(to.look, to.pos);
+    if (_gz0.lengthSq() < 1 || _gz1.lengthSq() < 1) return;
+    _gz0.normalize(); _gz1.normalize();
+    legGeom(from, to, 0.5, leg, _gzP, _gzL); _gzM.subVectors(_gzL, _gzP);
+    if (_gzM.lengthSq() < 1) return;
+    _gzM.normalize();
+    // control direction: the quadratic passes through the mid view at e = 0.5
+    var u = 1 - e, a = u * u - u * e, b = 4 * u * e, c = e * e - u * e;     // = u^2 d0 + 2ue (2m - (d0 + d1) / 2) + e^2 d1
+    _gzP.copy(_gz0).multiplyScalar(a).addScaledVector(_gzM, b).addScaledVector(_gz1, c);
+    var n = _gzP.length(), w = clamp((n - 0.2) / 0.25, 0, 1); if (!w) return;
+    w = w * w * (3 - 2 * w);                                                 // fades to the old look point, never switches
+    var dist = camLook.distanceTo(camPos);
+    _gzL.copy(camPos).addScaledVector(_gzP, dist / n);
+    camLook.lerp(_gzL, w);
   }
   /* free-roam / unsynced: the same vocabulary, chosen by what the leg IS (wide -> close dives, close -> wide reveals,
      inside one system slingshot / orbit / dolly in turn, between systems swoop / dolly / swoop / glide) with the side
@@ -5420,6 +5703,9 @@
     // the sway fades in over SWAY_IN s: a leg ends at zero velocity, so the hold must start at zero velocity too
     var amp = smoothstep01(D.hold / MOTION.SWAY_IN);
     _rel.copy(sh.pos).sub(sh.look).applyAxisAngle(_UP, Math.sin(D.orbit * 0.11) * 0.16 * amp); _rel.y += Math.sin(D.orbit * 0.07) * 18 * amp;
+    /* a slow push-in while the shot holds (1 % per second, saturating near 8 %; not on the overviews,
+       not on LITE / reduced motion). It grows from 0 with zero slope, so the arrival is unchanged. */
+    if (PUSH_K && D.subject && D.subject.kind !== 'over') { var hp = D.hold; _rel.multiplyScalar(1 - PUSH_K * 8 * (1 - Math.exp(-hp * hp / (8 * (hp + 1.5))))); }
     _tp.copy(sh.look).add(_rel); _tl.copy(sh.look);
     if (D.settleT < 1) {
       D.settleT = Math.min(1, D.settleT + dt / (D.settleDur || 0.7)); var e = smootherstep(D.settleT);
@@ -5427,6 +5713,7 @@
     } else { camPos.copy(_tp); camLook.copy(_tl); }
   }
   function smoothstep01(t) { return smooth(t); }
+  var PUSH_K = uiCalm() ? 0 : 0.01;
   function beginHold(sh) { D.settleFrom.pos.copy(camPos); D.settleFrom.look.copy(camLook); D.settleT = 0; D.settleDur = 0.7; D.hold = 0; D.orbit = 0; D.toShot = sh; D.to = sh; }
   function beginTravel(sh, subj, hubShot) {
     D.from.pos.copy(camPos); D.from.look.copy(camLook); D.toShot = sh; D.to = sh; D.toSubj = subj; D.subject = subj;
@@ -5462,9 +5749,24 @@
     CAP_CUR = cap; CAP_NEXT = sub;
     capEl.style.opacity = '0'; subEl.style.opacity = '0';
     if (CAP_T) clearTimeout(CAP_T);
-    CAP_T = setTimeout(function () { CAP_T = null; capEl.textContent = cap; writeSub(subEl, CAP_NEXT); capEl.style.opacity = '1'; subEl.style.opacity = '1'; }, 380);
+    CAP_T = setTimeout(function () {
+      CAP_T = null; capEl.textContent = cap; writeSub(subEl, CAP_NEXT); capStatus(); capEl.style.opacity = '1'; subEl.style.opacity = '1';
+      if (!uiCalm()) { NBD.ui.enter([capEl.parentNode, subEl], 70); NBD.ui.count(subEl, subEl.children.length ? '.f b' : null, 560, 40); }
+    }, 380);
   }
   var CAP_NEXT = '';
+  /* the dot beside the caption is the wall-sync mark, and it read as the stop's status: green beside "Power · On
+     battery". On an aspect stop that is not well it takes the stop's colour (amber / red / hollow). */
+  var CAP_ST = '';
+  function capStatus() {
+    var s = D.subject, a = s && s.kind === 'asp' && !SC.active && !TC.on && !THREAT.capHold ? aspOf(s.id) : null, st = a ? a.status : '';
+    var c = st === 'warn' || st === 'crit' || st === 'unknown' ? 's-' + st : '';
+    if (!a && s && !SC.active && !TC.on && / · \d+ down$/.test($('capsub').textContent)) c = 's-crit';   // a map stop whose own line counts devices down
+    /* no green dot beside no data (also "stream not measured right now", "not reported yet", "... unavailable") */
+    if (!c && s && !SC.active && !TC.on && /^(?:Waiting for data|.*\bnot (?:measured|reported)\b.*|.*\bunavailable)$/.test($('capsub').textContent)) c = 's-unknown';
+    if (c === CAP_ST) return;
+    var el = $('cap'); if (CAP_ST) el.classList.remove(CAP_ST); if (c) el.classList.add(c); CAP_ST = c;
+  }
 
   function directorSyncTick(dt) {
     if (D.toShot) trackShot(D.toShot);
@@ -5515,6 +5817,7 @@
   function freeGoto(key, name) {
     var subj = parseStop(key), sh = shotFor(subj), n = D.freeN = (D.freeN || 0) + 1;
     D.nextMove = pickMove(D.subject, subj, n); D.nextDir = (n >> 1) % 2 ? -1 : 1; D.lastMove = D.nextMove;
+    LEG_T = 2.6;
     beginTravel(sh, subj, needsHub(camLook, sh.look) ? overviewShot() : null);
     D.t = 0; D.dur = D.leg.move === 'glide' ? 2.0 : 2.6; D.stopKey = key;
     setCaption(wallName(name, key), subFor(subj));
@@ -5555,7 +5858,15 @@
      the next leg (SOLO.cut, at most one per 30 s) - the grid is kept because the cutaway is whole bars too. */
   var SOLO = { on: false, stops: [], idx: -1, phase: 'hold', tDep: 0, tArr: 0, tEnd: 0, n: 0, log: [], cut: null, cur: null, anchor: 0, sig: '' };
   var FRAME_TS = 0, FRAME_IV = 16.67;    // the rAF timestamp of the frame being built, and the smoothed frame interval
-  function soloHoldS(st) { if (st && st.hold) return st.hold; var k = String((st && st.key) || ''), b = tourBar(); return (/^over/.test(k) || /^stream:/.test(k)) ? 3 * b : 2 * b; }
+  function soloHoldS(st) {
+    var k = String((st && st.key) || ''), b = tourBar(), wide = /^over/.test(k) || /^stream:/.test(k);
+    if (REEL && !(st && st.subj)) return (wide ? REEL.wideBars : REEL.holdBars) * b;       // the reel: longer hero shots
+    if (st && st.hold) return st.hold;
+    return wide ? 3 * b : 2 * b;
+  }
+  /* the reel's stops when this screen tours alone (with a wall live it simply follows the wall's list, reel or not) */
+  var REEL_KEEP = /^(over:0$|wan$|fabric$|host:|asp:(web|ai|media)$)/;
+  function reelStops(l) { if (!REEL) return l; var k = l.filter(function (x) { return REEL_KEEP.test(String(x.key || '')); }); return k.length >= 3 ? k : l; }
   function soloStopList() {
     var l = WALL.anyStops && WALL.anyStops.length ? WALL.anyStops : null;
     if (!l) { try { var c = JSON.parse(localStorage.getItem('nxBedStops') || 'null'); if (c && c.length) l = c; } catch (e) { } }
@@ -5563,8 +5874,22 @@
       l = [{ key: 'over:0', name: 'Overview' }];
       Object.keys(TOUR.aspects).forEach(function (k) { l.push({ key: k, name: String(TOUR.aspects[k].name || '') }); });
       if (l.length > 1) l.push({ key: 'over:1', name: 'Overview' });
+      /* the reel touring alone (no wall has ever published its list, e.g. a recording of this page by itself): the
+         aspects alone gave a 4-stop loop (overview, websites, AI, media). Give it the wall reel's own running order:
+         the internet edge, the network core and every Proxmox galaxy between the aspects. */
+      if (REEL) {
+        var has = function (k) { return l.some(function (x) { return x.key === k; }); }, R = [{ key: 'over:0', name: 'Overview' }];
+        R.push({ key: 'wan', name: 'Internet edge' });
+        if (has('asp:web')) R.push({ key: 'asp:web', name: 'Websites' });
+        R.push({ key: 'fabric', name: 'Network core' });
+        NODES.forEach(function (nd, i) { if (!nd.gone && i < 2) R.push({ key: 'host:pve:' + nd.id, name: nodeName(nd.id) }); });
+        if (has('asp:ai')) R.push({ key: 'asp:ai', name: 'AI' });
+        if (has('asp:media')) R.push({ key: 'asp:media', name: 'Media' });
+        NODES.forEach(function (nd, i) { if (!nd.gone && i >= 2) R.push({ key: 'host:pve:' + nd.id, name: nodeName(nd.id) }); });
+        l = R;
+      }
     }
-    return l;
+    return reelStops(l);
   }
   function enterSolo() {
     var now = FRAME_TS || performance.now();
@@ -5580,7 +5905,8 @@
     var st;
     if (SOLO.cut) { st = SOLO.cut; SOLO.cut = null; }        // a moment's cutaway: one extra stop, then on to idx as planned
     else { idx = ((idx % L.length) + L.length) % L.length; SOLO.idx = idx; st = L[idx]; }
-    var bar = tourBar() * 1000;
+    var bar = tourBar() * 1000 * (REEL ? REEL.legBars : 1);
+    LEG_T = bar / 1000;
     SOLO.cur = st; SOLO.phase = 'travel'; SOLO.tDep = tDep; SOLO.tArr = tDep + bar; SOLO.tEnd = SOLO.tArr + soloHoldS(st) * 1000;
     var subj = st.subj || parseStop(st.key), sh = st.shot || shotFor(subj), n = D.freeN = (D.freeN || 0) + 1;
     var mv = pickMove(D.subject, subj, n); if (mv === 'slingshot') mv = 'orbit';      // no slingshot / roll moves
@@ -5684,6 +6010,7 @@
         var sTo = shotFor(toSubj);
         // the wall's leg style (optional, lightstate v11): absent -> today's glide, exactly as before
         D.nextMove = MOVES[s.move] ? s.move : null; D.nextDir = s.move_dir === -1 ? -1 : 1; D.lastMove = D.nextMove || 'none';
+        LEG_T = Math.max(0.8, +s.travel_s || 2);
         beginTravel(sTo, toSubj, needsHub(camLook, sTo.look) ? overviewShot() : null);
         D.travelP0 = clamp(s.prog || 0, 0, 1); D.arrived = false; D.tourRate = 1; D.syncLastMs = 0;
       }
@@ -6153,7 +6480,7 @@
   function threatChip(d) {
     if (!d) return;
     var c = d.counts || {}, lvl = clamp(+d.level || 0, 0, 3), sig = lvl + '|' + (c.banned || 0) + '|' + (c.secmon_critical || 0) + '|' + (c.secmon_high || 0);
-    THREAT.level = lvl; THREAT.counts = c;
+    THREAT.level = lvl; THREAT.counts = c; THREAT.at = Date.now();
     if (sig !== THREAT.chip) { THREAT.chip = sig; statusRender(); }
   }
   function threatFrame(d) {
@@ -6166,7 +6493,7 @@
      6 per host - /api/threats/stream as the 6th was verified on the TV to wedge navigation (see STREAMS above)
      and would starve every fetch poll of a socket. A 5 s poll comparing `seq` costs one short request. */
   var threatPoll = null;
-  function pollThreats() { if (!live()) return; fetch('/api/threats', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(threatFrame).catch(function () { }); }
+  function pollThreats() { if (!live()) return; fetch('/api/threats', { cache: 'no-store' }).then(function (r) { if (!r.ok) throw new Error('threats ' + r.status); return r.json(); }).then(threatFrame).catch(function () { }); }
   if (!NXF.nothreat) { pollThreats(); threatPoll = setInterval(pollThreats, 5000); }
 
   /* ============================== data ============================== */
@@ -6184,8 +6511,9 @@
   }
   function pollAll() {
     if (!live()) return;                                 // every HUD poll pauses while the screen is dark
-    fetch('/api/all', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (d) {
-      var t0 = performance.now(); BOOT.all = true; S.lastAll = Date.now();
+    // an error page is not an answer (a 500 with a JSON body must not read as "0 guests, no problems")
+    fetch('/api/all', { cache: 'no-store' }).then(function (r) { if (!r.ok) throw new Error('all ' + r.status); return r.json(); }).then(function (d) {
+      var t0 = performance.now(); BOOT.all = true; S.lastAll = Date.now(); S.warm = !!(d.nodes && d.nodes.length);
       S.tele = d.telemetry || null; S.guests = d.guests || []; S.nodes = d.nodes || []; S.pools = d.pools || []; S.storage = d.storage || []; S.zbx = d.zabbix || {}; S.unifi = d.unifi || {};
       S.edge = d.edge || null; S.external = d.external || null; S.backups = d.backups || null;
       NODES.forEach(function (n) { fillGuests(galaxies[n.id], guestsOf(n.id)); });
@@ -6194,8 +6522,8 @@
       if (S.edge && S.edge.threats && THREAT.seq === null) threatChip(S.edge.threats);
       hud();
       cpuMark('all', t0);
-    }).catch(function () { BOOT.all = true; });
-    fetch('/api/topology', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (d) {
+    }).catch(function () { BOOT.all = true; if (!S.lastAll) { try { hud(); } catch (e) { } } });   // nothing yet: the HUD says so (dashes, "Waiting for data")
+    fetch('/api/topology', { cache: 'no-store' }).then(function (r) { if (!r.ok) throw new Error('topology ' + r.status); return r.json(); }).then(function (d) {
       var t0 = performance.now(); BOOT.topo = true;
       S.topo = d; S.flows = d.flows || []; S.totals = d.totals || {};
       var gwN = null, swN = null, apN = null;
@@ -6218,8 +6546,10 @@
       // routed through setLabelText (not a direct .textContent poke) so the shrink-wrapped
       // box gets re-measured whenever the sub-line's length changes — see labelsTick's use
       // of L.w for the true edge-clipping guard
-      setLabelText(L_bridge, BRIDGE_TITLE + ' · ' + (bridge > 0 ? fmtBps(bridge) : 'idle'), '');
-      setLabelText(L_sun, 'Internet · ' + fmtBps(FAM.wan_in.bps) + ' in · ' + fmtBps(FAM.wan_out.bps) + ' out', '');
+      // a warming backend answers an empty map: no "idle" / "0 b/s" read from it
+      var tw = (d.nodes || []).length > 0; S.topoWarm = tw && S.totals.wan_rx_bps != null;
+      setLabelText(L_bridge, BRIDGE_TITLE + (tw ? ' · ' + (bridge > 0 ? fmtBps(bridge) : 'idle') : ''), '');
+      setLabelText(L_sun, 'Internet' + (S.topoWarm ? ' · ' + fmtBps(FAM.wan_in.bps) + ' in · ' + fmtBps(FAM.wan_out.bps) + ' out' : ''), '');
       updatePlanetLabels();
       refreshLabels();                                                     // client label content (rx/tx) just moved
       cpuMark('topo', t0);
@@ -6231,7 +6561,7 @@
     fetch('/api/gpu').then(function (r) { return r.json(); }).then(function (j) { S.gpus = (j && j.gpus) || []; hud(); }).catch(function () { });
   }
   setInterval(pollAll, 6000); pollAll();
-  setInterval(pollTour, 15000); pollTour();
+  pollTour();                                                   // reschedules itself on the shared beat (TOUR_SYNC_MS)
   setInterval(pollShowtime, 5000); pollShowtime();
 
   /* ============================== HUD (2026-10-08 production chrome, docs/contracts.md) ==============================
@@ -6301,7 +6631,7 @@
     var nd0 = S.nodes.filter(function (x) { return x.node === id; })[0], nd = nd0 || {}, rows = [];
     if (!nd0) {                                                 // a new node the stats feed has not reported yet: what is known, no zeros
       var gl0 = guestsOf(id), host = null; Object.keys(UNI.recs).forEach(function (k) { var R = UNI.recs[k]; if (R.role === 'core' && R.F && R.F.gal && R.F.gal.nd.id === id) host = R.b; });
-      rows.push(hRow('Guests', gl0.filter(function (g) { return g.status === 'running'; }).length + ' / ' + gl0.length + unit(' running')));
+      rows.push(hRow('Guests', haveGuests(gl0) ? gl0.filter(function (g) { return g.status === 'running'; }).length + ' / ' + gl0.length + unit(' running') : '<small>not reported yet</small>'));
       if (host) rows.push(hRow('Host', host.status === 'down' ? 'down' : 'up', host.status === 'down' ? 'crit' : ''));
       rows.push(hRow('CPU / memory', '<small>not reported yet</small>'));
       var br0 = backupRunRow(id); if (br0) rows.push(br0);
@@ -6321,7 +6651,8 @@
       mine.forEach(function (g) { rows.push(hBar(gpuName(g.name), g.util || 0, (g.util || 0) + unit('%') + ' · ' + num(g.temp) + unit(' °C'))); });
       mine.forEach(function (g) { rows.push(hBar(gpuName(g.name).replace(/^(RTX|GTX)\s+/, '') + ' VRAM', g.mem_total ? g.mem_used / g.mem_total * 100 : 0, (g.mem_used / 1024).toFixed(1) + ' / ' + (g.mem_total / 1024).toFixed(0) + unit(' GB'))); });
       rows.push(hRow('GPU power', mine.map(function (g) { return Math.round(g.power || 0); }).join(' + ') + unit(' W')));
-      (st.ollama || []).forEach(function (o) { var m = (o.loaded || []).map(function (x) { return x.name; }).join(', '); if (m) rows.push(hRow('Ollama ' + o.name, esc(m), (o.loaded || []).some(function (x) { return x.busy; }) ? '' : '')); });
+      // the model without its ":latest" tag, one name and a count: "text-embedding-model:latest" was cut to "text-embedding-mo..." by the row
+      (st.ollama || []).forEach(function (o) { var m = (o.loaded || []).map(function (x) { return String(x.name || '').replace(/:latest$/, ''); }).filter(Boolean); if (m.length) rows.push(hRow('Ollama ' + o.name, esc(m[0]) + (m.length > 1 ? unit(' +' + (m.length - 1)) : ''), 'fit')); });
       var cor = st.coral; if (cor) rows.push(hRow('Detector', esc(cor.model || cor.detector || '—') + (cor.inference_ms != null ? ' · ' + cor.inference_ms.toFixed(1) + unit(' ms') : '')));
       if (T) {
         if ((T.smart_n || {})[id] != null) rows.push(hRow('Drives', num((T.smart_n || {})[id]) + ' ok · ' + num((T.smart_hot || {})[id]) + unit(' °C')));
@@ -6388,7 +6719,12 @@
     Object.keys(UNI.recs).forEach(function (id) { var b = UNI.recs[id].b; if (b && b.lab && (String(b.label || '').toLowerCase() === k || String(b.short || '').toLowerCase() === k)) hit = true; });
     return hit;
   }
-  /* ============================== problems, one vocabulary (docs/contracts.md, 2026-10-10) ==============================
+  function awayHost(h) {
+    var k = String(h).toLowerCase(), hit = false;
+    Object.keys(UNI.recs).forEach(function (id) { var b = UNI.recs[id].b; if (b && b.status === 'down' && (b.away || b.down_why === 'gone') && (String(b.label || '').toLowerCase() === k || String(b.short || '').toLowerCase() === k)) hit = true; });
+    return hit;
+  }
+  /* ============================== problems, one vocabulary (docs/contracts.md) ==============================
      "<short host> · <short problem>", grouped by host (worst kept), worst first, lab last; at most 3 then "+N more".
      Red only for a real outage (sev >= 4 on a non-lab host), amber for warnings, lab never red. The source is the
      backend's normalised /api/tour problems when present; otherwise the same rules applied here to Zabbix alert_hosts
@@ -6428,13 +6764,15 @@
   }
   var PROB = { list: [], src: '' };
   function probList() {
-    var out = [], tp = TOUR.ok && Array.isArray(TOUR.problems) ? TOUR.problems : null;
-    if (tp) tp.forEach(function (p) { if (p && p.host) out.push({ host: String(p.host), text: String(p.text || 'problem'), sev: probSev(p.sev), lab: !!p.lab }); });
-    else {
+    var out = [], tp = TOUR.pAt && Array.isArray(TOUR.problems) ? TOUR.problems : null;
+    if (tp) tp.forEach(function (p) { if (p && p.host) out.push({ host: cap1(cleanName(p.host) || String(p.host)), text: String(p.text || 'problem'), sev: probSev(p.sev), lab: !!p.lab, lead: !!p.lead }); });
+    else if (TOUR.gone) {
       var ah = (S.zbx && S.zbx.alert_hosts) || {}, by = {};
       Object.keys(ah).forEach(function (h) {
         var a = ah[h] || {}, nm = (a.names || [])[0] || '', lab = isLabHost(h, a) || /^demo[-_]/i.test(h) || /\(synthetic\)/i.test(nm);
         var sh = hostShort(h), k = normKey(sh), p = { host: sh, text: probText(h, nm), sev: +a.sev || 0, lab: lab };
+        // the presence rule, as /api/tour applies it: an away / gone device that does not answer is not a problem
+        if (awayHost(h)) p.sev = /ping|unreachable|not available/i.test(nm) ? 1 : Math.min(p.sev, 3);
         if (!by[k] || p.sev > by[k].sev) by[k] = p;
       });
       Object.keys(by).forEach(function (k) { out.push(by[k]); });
@@ -6442,21 +6780,51 @@
     out = out.filter(function (p) { return p.sev >= 2; });
     out.forEach(function (p) { p.cls = p.lab ? 'lab' : p.sev >= 4 ? 'crit' : 'warn'; });
     var rank = { crit: 0, warn: 1, lab: 2 };
-    out.sort(function (a, b) { return (rank[a.cls] - rank[b.cls]) || (b.sev - a.sev); });
+    out.sort(function (a, b) { return (rank[a.cls] - rank[b.cls]) || (!!b.lead - !!a.lead) || (b.sev - a.sev); });   // lead: the UPS on battery goes first
     if (THREAT.secOn) out.unshift({ host: 'Security', text: THREAT.secTitle ? clip(sentence(THREAT.secTitle).toLowerCase(), 28) : 'finding', sev: 4, cls: 'crit' });
     var why = document.body.classList.contains('st-alert') ? (((document.querySelector('#st-alert .why') || {}).textContent) || '').trim() : '';
     if (why && why !== '—') out.splice(out.filter(function (p) { return p.cls === 'crit'; }).length, 0, { host: 'Alert', text: clip(why.toLowerCase(), 28), sev: 3, cls: 'warn' });
     PROB.list = out; PROB.src = tp ? 'tour' : 'zabbix';
     return out;
   }
+  /* "No answer" is not "healthy" (a page loaded while the backend was down read "All systems normal",
+     Outages 0). The list is trusted only after a good answer: ok = current; wait = nothing has answered since the page
+     loaded; none = the backend answers but its problem feed never has; stale = it answered once and went quiet (age, s). */
+  var FEED_OLD_S = 120;
+  function probFeed() {
+    var now = Date.now(), age;
+    if (TOUR.pAt && Array.isArray(TOUR.problems)) {
+      var f = (TOUR.feeds && TOUR.feeds.problems) || {};
+      age = (now - TOUR.pAt) / 1000;
+      if (f.state === 'none') return { state: 'none' };
+      if (f.state === 'stale') return { state: 'stale', age: f.age_s != null ? +f.age_s + age : null };
+      return age > TOUR_STALE_S ? { state: 'stale', age: age } : { state: 'ok' };
+    }
+    if (!TOUR.gone || !S.lastAll) return { state: 'wait' };      // /api/tour has not answered yet: no list of our own in the meantime
+    if (!S.zbx || !S.zbx.alert_hosts) return { state: 'none' };
+    age = (now - S.lastAll) / 1000;
+    return age > FEED_OLD_S ? { state: 'stale', age: age } : S.zbx.error ? { state: 'stale', age: null } : { state: 'ok' };
+  }
+  function agoShort(s) { s = Math.max(0, +s || 0); return s < 90 ? Math.round(s) + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : s < 172800 ? Math.round(s / 3600) + ' h' : Math.round(s / 86400) + ' d'; }
+  function feedNote(fd) {
+    return fd.state === 'ok' ? '' : fd.state === 'wait' ? 'Waiting for data' : fd.state === 'none' ? 'Problem feed unavailable'
+      : fd.age != null ? 'Last checked ' + agoShort(fd.age) + ' ago' : 'Problem feed not answering';
+  }
   function critHosts() { return PROB.list.filter(function (p) { return p.cls === 'crit' && p.host !== 'Security' && p.host !== 'Alert'; }).map(function (p) { return p.host; }); }
-  var THREAT_WORD = ['Normal', 'Elevated', 'High', 'Critical'];
+  var THREAT_WORD = ['Normal', 'Elevated', 'High', 'Severe'];   // tour.THREAT: one set of words on both screens
+  // and one colour rule, the server's (tour.asp_security): a raised level is amber, red only with a new critical finding today
+  function threatCls(lvl) {
+    var a = aspOf('asp:security'), s = '';
+    ((a && a.facts) || []).forEach(function (f) { if (f && f.k === 'Threat') s = f.s; });
+    return s === 'crit' ? 'crit' : lvl >= 1 ? 'warn' : 'ok';
+  }
   var ALERT = { html: '', cls: '', t: 0 };
   // the chip: never wider than its content, top centre inside the header band (never on the subject). A content change
   // fades out, swaps, fades in (§9.4); the chip itself fades rather than display-toggling.
   function alertRefresh() {
-    var list = probList(), html, cls;
-    if (!list.length) { html = '<span class="p ok"><i></i>All systems normal</span>'; cls = 'calm'; }
+    var list = probList(), note = feedNote(probFeed()), html, cls;
+    var fnt = '<span class="fnt">' + note + '</span>';           // the feed note's age ticks in place (below), never a chip fade a second
+    if (!list.length) { html = note ? '<span class="p unk"><i></i>' + fnt + '</span>' : '<span class="p ok"><i></i>All systems normal</span>'; cls = 'calm'; }
     else {
       /* the chip read "+20 more" for good. The same problem on several hosts is now ONE entry ("No ping
          response · 2 hosts"; a single host keeps "host · text"), the three worst distinct entries show (the list is
@@ -6476,11 +6844,17 @@
       html = gs.slice(0, 3).map(function (g) {
         var tx = String(g.text);
         return '<span class="p ' + g.cls + '"><i></i>' + (g.n > 1 ? esc(tx.charAt(0).toUpperCase() + tx.slice(1)) + ' · ' + g.n + ' hosts' : esc(g.host) + ' · ' + esc(tx)) + '</span>';
-      }).join('') + (more.length ? '<span class="more">+' + more.join(' · ') + '</span>' : '');
+      }).join('') + (more.length ? '<span class="more">+' + more.join(' · ') + '</span>' : '') + (note ? '<span class="more">' + fnt + '</span>' : '');
       cls = gs[0].cls === 'crit' ? 'crit' : 'calm';
     }
     if (html === ALERT.html && cls === ALERT.cls) return;
-    var el = $('alert'), first = !ALERT.html;
+    var el = $('alert'), first = !ALERT.html, key = html.replace(/<span class="fnt">[^<]*<\/span>/, '');
+    /* "Last checked 31 s ago" -> "32 s ago" is the same chip: the text changes in place (the whole chip used to
+       cross-fade every second while the list was stale) */
+    if (!first && key === ALERT.key && cls === ALERT.cls && !el.classList.contains('swap')) {
+      var fe = el.querySelector('.fnt'); if (fe) { fe.textContent = note; ALERT.html = html; return; }
+    }
+    ALERT.key = key;
     ALERT.html = html; ALERT.cls = cls;
     if (first) { el.innerHTML = html; el.className = 'hud on ' + cls; return; }
     el.classList.add('swap'); clearTimeout(ALERT.t);
@@ -6488,17 +6862,21 @@
   }
   function statusRender() {
     if (!PROB.src) probList();
-    var crit = critHosts().length, warns = PROB.list.filter(function (p) { return p.cls === 'warn'; }).length, lvl = THREAT.level || 0, c = THREAT.counts || {};
+    var crit = critHosts().length, warns = PROB.list.filter(function (p) { return p.cls === 'warn' && p.host !== 'Alert'; }).length, lvl = THREAT.level || 0, c = THREAT.counts || {};
     var all = allGuests(), upAll = all.filter(function (g) { return g.status === 'running'; }).length;
+    /* no answer yet = a dash and a grey dot, never a green 0; a feed gone quiet keeps its last numbers without the
+       green (the chip carries "Last checked ...") */
+    var fs = probFeed().state, known = fs === 'ok' || fs === 'stale', calm = fs === 'ok' ? 'ok' : '';
+    var thOk = THREAT.level != null && Date.now() - (THREAT.at || 0) < FEED_OLD_S * 1000;
     var rows = [
-      hDot('Outages', String(crit), crit ? 'crit' : 'ok'),                 // the same list (and words) as the chip, §9.3
-      hDot('Warnings', String(warns), warns ? 'warn' : 'ok'),
-      hDot('Services', upAll + ' / ' + all.length + unit(' running'), ''),
-      hDot('Threat level', THREAT_WORD[lvl] + (c.banned ? ' · ' + c.banned + unit(' banned') : ''), lvl >= 2 ? 'crit' : lvl === 1 ? 'warn' : 'ok'),
-      hDot('Viewers', edgeInfo.audience ? edgeInfo.viewers + unit(' now') + ' · ' + edgeInfo.viewers1h + unit(' / h') : Math.round(edgeInfo.rpm) + unit(' req/min'), '', 'st-viewers')
+      hDot('Outages', known || crit ? String(crit) : '–', crit ? 'crit' : calm),   // the same list (and words) as the chip, §9.3; a known outage counts with the feed out, a 0 needs the feed
+      hDot('Warnings', known || warns ? String(warns) : '–', warns ? 'warn' : calm),
+      hDot('Services', haveGuests(all) ? upAll + ' / ' + all.length + unit(' running') : '–', ''),
+      hDot('Threat level', thOk ? THREAT_WORD[lvl] + (c.banned ? ' · ' + c.banned + unit(' banned') : '') : '–', !thOk ? '' : threatCls(lvl)),
+      hDot('Viewers', !S.lastAll ? '–' : edgeInfo.audience ? edgeInfo.viewers + unit(' now') + ' · ' + edgeInfo.viewers1h + unit(' / h') : Math.round(edgeInfo.rpm) + unit(' req/min'), '', 'st-viewers')
     ].join('');
     var rw = $('status-rows'); if (rw.innerHTML !== rows) { rw.innerHTML = rows; if (AUD.hit > 0) { var v = $('st-viewers'); if (v) v.classList.add('hit'); } }
-    var m = UNI.on && UNI.counts ? (UNI.counts.total || 0) + ' devices' : ((S.unifi && S.unifi.clients) || 0) + ' clients';
+    var m = UNI.on && UNI.counts && UNI.counts.total ? UNI.counts.total + ' devices' : S.lastAll && S.unifi && S.unifi.clients != null ? S.unifi.clients + ' clients' : '—';
     var mm = $('status-m'); if (mm.textContent !== m) mm.textContent = m;
   }
   function hud() {
@@ -6506,8 +6884,9 @@
       if (n.gone) { delete CARDS.rows[n.id]; return; }
       var nd = S.nodes.filter(function (x) { return x.node === n.id; })[0] || {}, gl = guestsOf(n.id);
       var up = gl.filter(function (g) { return g.status === 'running'; }).length, memp = nd.mem_total ? nd.mem_used / nd.mem_total * 100 : 0;
-      CARDS.rows[n.id] = { title: nodeName(n.id), meta: up + ' / ' + gl.length + ' guests', rows: nodeRows(n.id) };
-      setLabelText(L_gal[n.id], nodeName(n.id) + ' · ' + plural(gl.length, 'guest'), '');
+      var hg = haveGuests(gl);
+      CARDS.rows[n.id] = { title: nodeName(n.id), meta: hg ? up + ' / ' + gl.length + ' guests' : '', rows: nodeRows(n.id) };
+      setLabelText(L_gal[n.id], nodeName(n.id) + (hg ? ' · ' + plural(gl.length, 'guest') : ''), '');
       // scene: core size follows memory in use; spin TARGET only (the loop eases gal.spin toward it, MOTION.SPIN_TAU)
       var gal = galaxies[n.id]; gal.coreR = 16 + memp * 0.16; gal.spinT = MOTION.spin(nd.cpu);
     });
@@ -6523,15 +6902,18 @@
     if (right.length) cardRender($('card-r'), 'r', right, CARDS.pageR);
   }
   // once a second (animate's dataset tick): the stale marker, the backend's alert mode and the overview-only legend row
-  var HUD1 = { st: null, upd: null, over: null };
+  var HUD1 = { st: null, upd: null, over: null, feed: null };
   function hudSecond() {
     hudRects();
-    var age = S.lastAll ? (Date.now() - S.lastAll) / 1000 : 0, u = age > 30 ? 'Data ' + Math.round(age) + ' s old' : '';
+    var age = S.lastAll ? (Date.now() - S.lastAll) / 1000 : 0, u = !S.lastAll ? 'Waiting for data' : age > 30 ? 'Data ' + agoShort(age) + ' old' : '';
     if (u !== HUD1.upd) { HUD1.upd = u; $('updated').textContent = u; }
+    var fn = feedNote(probFeed()) + '|' + (THREAT.level != null && Date.now() - (THREAT.at || 0) < FEED_OLD_S * 1000);
+    if (fn !== HUD1.feed) { HUD1.feed = fn; alertRefresh(); statusRender(); }   // a feed going quiet (or answering at last) shows without waiting for a poll
     var st = document.body.classList.contains('st-alert'); if (st !== HUD1.st) { HUD1.st = st; alertRefresh(); }
     var ov = LABEL.mode === 'over' && !SC.active; if (ov !== HUD1.over) { HUD1.over = ov; document.body.classList.toggle('nx-over', ov); }
     // free roam writes its caption once per stop: keep the live sub-line current (it read "0 / 0 services" until the next stop)
     if ((D.mode === 'free' || D.mode === 'solo') && !SC.active && !TC.on && !THREAT.capHold && CAP_CUR && D.subject) setCaption(CAP_CUR, subFor(D.subject));
+    capStatus();
   }
   function cardTick(dt) {
     CARDS.t += dt; CARDS.tR += dt;
@@ -6855,7 +7237,7 @@
   (function () {
     if (!BURN.on) return;
     document.body.classList.add('nx-oled');
-    var ids = ['clock', 'date', 'alert', 'status', 'card-gpu', 'card-nb', 'caption', 'legend', 'updated'];
+    var ids = ['clock', 'date', 'alert', 'status', 'card-l', 'card-r', 'caption', 'legend', 'updated'];
     ids.forEach(function (id, i) { var el = $(id); if (el) BURN.els.push({ el: el, per: 240 + 120 * i / (ids.length - 1), ph: i * 2.399, sig: '', since: Date.now(), dim: false }); });
     function onInput() { BURN.lastInput = Date.now(); if (BURN.hidden) { BURN.hidden = false; document.body.classList.remove('nx-hudoff'); } }
     ['keydown', 'pointerdown', 'pointermove', 'wheel'].forEach(function (e) { addEventListener(e, onInput, { passive: true }); });
@@ -6966,7 +7348,7 @@
       /* 2026-10-09: a close-up (host / category stop) used to burn the bulge to a flat white disc (0.5-0.8 % of the core
          crop at 255 in all channels, measured at 4K): the bulge's own gain and the halo sprite now ease down
          with closeness, so the photographed bulge keeps its gradient and dust lanes up close; wide shots are untouched */
-      g.halo.material.opacity = 0.42 * g.haloK * (1 - 0.78 * near) * TVL.halo;   // 0.42: the A/C value (the 2026-10-07 restraint had 0.3); half over a shared plate
+      g.halo.material.opacity = 0.42 * g.haloK * (1 - 0.78 * near) * TVL.halo * (g.l2 && L2.on ? L2.halo : 1);   // 0.42: the A/C value (an earlier, more restrained value was 0.3); half over a shared plate
       if (g.coreGain0 == null) g.coreGain0 = g.coreMat.uniforms.gain.value;
       g.coreMat.uniforms.gain.value = g.coreGain0 * (1 - 0.4 * near * TVL.core);
       g.light.intensity = (2.5 + beat * 5) * (1 - 0.3 * near); g.light.color.setHex(alert ? 0xff5a6a : n.accent);
@@ -7681,11 +8063,51 @@
   window.NEXUS.TOUR = TOUR; window.NEXUS.ASP_SHOT = ASP_SHOT; window.NEXUS.probList = probList; window.NEXUS.pollTour = pollTour;
   window.NEXUS.testAspect = function (key, name) { D.mode = 'free'; D.pinStop = true; D.pinFree = true; freeGoto(key, name || ''); return aspOf(key) ? 'aspect ' + key : 'unknown ' + key + ' (fallback)'; };
   window.NEXUS.TVL = TVL;
+  // LOOK2 QA: flip the developed look live (same instant, same camera: A/B frames), or retune it (NEXUS.L2.g = 0.8; NEXUS.look2(1))
+  window.NEXUS.L2 = L2;
+  // v4 knot layer QA: NEXUS.fg(0|1) flips the lifted layer and the plate's matching subtraction live (same-instant A/B)
+  window.NEXUS.fg = function (v) {
+    if (v != null && HDR && !NXF.nofg) { FGL.on = v ? 1 : 0; U_FGP.value.w = FGL.on ? FGL.w : 0; U_FGP.value.x = FGL.on ? FGL.sub : 0; }
+    return { on: FGL.on, v4: G2V4.used.slice(), lift: FGL.lift, w: FGL.w };
+  };
+  /* QA: NEXUS.plateAB(2|4) shows the v2 or the v4 plates on the same frame (same camera, same instant) for A/B stills;
+     the v2 textures are fetched on the first call (call it once early, then the flip is instant) */
+  window.NEXUS.v4look = function (o) {
+    if (o && o.close) { Object.assign(V4C, o.close); U_V4C.value.set(V4C.nuc, V4C.dip, V4C.hx, V4C.burn); delete o.close; }
+    if (o) { Object.assign(V4L, o); U_V4.value.set(V4L.nuc, V4L.dip, V4L.hx, V4L.burn);
+      NODES.forEach(function (n) { var f = galaxies[n.id] && galaxies[n.id].fg; if (f && f.bulgeV4) f.bulgeV4.set(L2.body, L2.hot * V4L.hot); }); }
+    var g = {}; NODES.forEach(function (n) { var x = galaxies[n.id]; if (x && x.fg && x.fg.v4) g[n.id] = [+(x.dn || 0).toFixed(2), +(x.v4k || 0).toFixed(2)]; });
+    return { wide: V4L, close: V4C, g: g };
+  };
+  window.NEXUS.plateAB = function (v) {
+    var out = [];
+    NODES.forEach(function (n) {
+      var g = galaxies[n.id], f = g && g.fg; if (!f || !f.v4) return;
+      if (!f.v2 && !f.v2req && G2MAN) { f.v2req = 1; G2MAN.then(function (m) { var v2 = plateV2(m)[f.file]; if (v2) loadTex(v2, function (t) { f.v2 = t; }); }); }
+      var two = v === 2 && f.v2;
+      f.mat.map = two ? f.v2 : f.v4; f.mat.needsUpdate = true;
+      if (f.mat.userData.uL2Bk) f.mat.userData.uL2Bk.value = two ? 0 : 1;
+      if (f.mat.userData.uFgOn) f.mat.userData.uFgOn.value = (two || !f.mesh) ? 0 : 1;
+      if (f.mesh) f.mesh.userData.ab = two ? 1 : 0;
+      if (f.core && f.bulgeV4) f.core.uniforms.uL2B.value = two ? U_L2BULGE.value : f.bulgeV4;
+      out.push([n.id, two ? 2 : 4]);
+    });
+    return out;
+  };
+  window.NEXUS.look2 = function (v) {
+    L2.on = (v && L2C) ? 1 : 0; U_L2.value = L2.on; look2Sync();
+    gradePass.uniforms.uHue.value = L2.on ? L2.hue : 0; if (HDR) gradePass.uniforms.uCon.value = L2.on ? L2.con : 0.1;
+    Object.keys(galaxies).forEach(function (id) { (galaxies[id].hazeIn || []).forEach(function (sp) { sp.material.opacity = sp.userData.op * (L2.on ? L2.haze : 1); }); });
+    return L2.on;
+  };
+  // QA: the close-up vibrance ease, live; returns the setting and each galaxy's distance in plate radii
+  window.NEXUS.l2cl = function (o) { if (o) { Object.assign(L2CL, o); U_L2CL.value = L2CL.sat; }
+    var dn = {}; Object.keys(galaxies).forEach(function (id) { var g = galaxies[id]; if (g && g.dn != null) dn[id] = Math.round(g.dn * 100) / 100; }); return { cl: L2CL, dn: dn }; };
   // QA: the solo tour, the moments, the dark stages, the grade hooks, the stream profile
   window.NEXUS.SOLO = SOLO; window.NEXUS.MOM = MOM; window.NEXUS.DK = DK; window.NEXUS.GR2 = GR2; window.NEXUS.WFX = WFX;
   window.NEXUS.UHD = UHD ? { on: true, K: UHD_K, F: UHD_F, stats: uhdStats, pin: function () { return UHD_PIN; }, scale: uhdScale, view: function () { return [viewW(), viewH()]; } } : null;
   window.NEXUS.BED = BED; window.NEXUS.LITE = LITE; window.NEXUS.FC = function () { return GR2.frame & 65535; };
-  window.NEXUS.BURN = BURN; window.NEXUS.CAMQ = CAMQ; window.NEXUS.P1 = P1;
+  window.NEXUS.BURN = BURN; window.NEXUS.CAMQ = CAMQ; window.NEXUS.P1 = P1; window.NEXUS.DIR = { D: D, pos: camPos, look: camLook }; window.NEXUS.GAZE = GAZE;   // QA: the director's leg, read-only
   window.NEXUS.WALL = WALL; window.NEXUS.HUDR = HUDR; window.NEXUS.G2V2 = G2V2; window.NEXUS.ASP_PLATE = ASP_PLATE; window.NEXUS.BLK_SHOT = BLK_SHOT; window.NEXUS.SUN_HERO = SUN_HERO; window.NEXUS.BLK = BLK; window.NEXUS.plateCover = function (node) { var sh = D.toShot, g = galaxies[node]; return sh && g ? plateCover(g, sh) : null; };
   window.NEXUS.story = function () { var el = $('story'); return { cur: STORY.cur, dom: el ? el.textContent : '', on: !!(el && el.classList.contains('on')), n: STORY.shown }; };
   function homeWorld(id, settled) {

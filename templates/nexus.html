@@ -52,6 +52,7 @@
   .lbl.sun b,.lbl.bridge b{font-weight:500}
   .lbl.grp b{font-weight:600;color:var(--ink2)}
   .lbl.down b,.lbl.guest.down b,.lbl.guest.far.down b{color:#e5848a}
+  .lbl.guest.stopped b{color:var(--ink2)}   /* a guest somebody stopped: calm, not an outage */
   /* lab gear: a small outlined tag after the name - a role, not a status, so no colour */
   .lbl.lab b::after{content:'LAB';display:inline-block;margin-left:5px;padding:0 3px;font-size:9px;line-height:11px;font-weight:600;
     letter-spacing:.05em;color:var(--ink2);border:1px solid rgba(154,164,177,.5);border-radius:2px;vertical-align:1px;text-shadow:none}
@@ -81,7 +82,7 @@
   #alert .p{display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-s);color:var(--ink)}
   #alert .p i{width:6px;height:6px;border-radius:50%;background:var(--ink3);flex:none}
   #alert .p.crit i{background:var(--crit)}#alert .p.warn i{background:var(--warn)}#alert .p.ok i{background:var(--ok)}
-  #alert .p.ok{color:var(--ink2)}#alert .p.lab{color:var(--ink2)}
+  #alert .p.ok{color:var(--ink2)}#alert .p.lab,#alert .p.unk{color:var(--ink2)}
   #alert .more{font-size:var(--fs-s);color:var(--ink2)}
   @keyframes pulse{50%{opacity:.35}}
   .panel{position:fixed;pointer-events:none;width:280px;padding:9px 12px 8px;background:var(--panel);border:1px solid var(--line);border-radius:6px;
@@ -131,6 +132,9 @@
   #capsub .f.warn b{color:#e3b341}#capsub .f.crit b{color:#ff9b93}
   #sync{display:inline-block;width:8px;height:8px;border-radius:50%;border:1.5px solid var(--ink3);flex:none}
   #sync.on{background:var(--ok);border-color:var(--ok)}
+  #cap.s-warn #sync{background:var(--warn);border-color:var(--warn)}
+  #cap.s-crit #sync{background:var(--crit);border-color:var(--crit)}
+  #cap.s-unknown #sync{background:transparent;border-color:var(--ink3)}
   #sync span{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
   body.nx-threat #cap{color:#ff9b93}
   body.nx-audience #cap{color:var(--ink)}
@@ -246,6 +250,11 @@
   tick();setInterval(tick,1000);
 })();
 </script>
+<script>/* switches by URL: /nexus?nxflags=nolook2,nofg,platev4 sets window.NX_FLAGS before nexus.js reads it;
+   localStorage.nxflags still applies too (the URL's flags come first). No ?nxflags= = nothing set. */
+(function(){try{var m=/[?&]nxflags=([^&#]*)/.exec(location.search);if(!m||window.NX_FLAGS)return;var u=decodeURIComponent(m[1].replace(/\+/g,' '));
+  var ls='';try{ls=localStorage.getItem('nxflags')||'';}catch(e){}window.NX_FLAGS=ls?u+','+ls:u;}catch(e){}})();
+</script>
 <script>window.LIGHTSYNC_SRC='nexus';window.LIGHTSYNC_TOUR=false;</script>
 <script>/* one /api/pulse/stream per page: nexus.js opens it at the reveal and re-broadcasts each beat as 'nb:pulse', so
    showtime.js listens to that instead of opening a second socket (browsers allow 6 per host) */
@@ -258,22 +267,22 @@ window.NB_PULSE_SHARED=true;</script>
     return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
   window.loadConfig().then(function (C) {
     document.title = C.brand + ' · nexus';
-    /* the legend is the configured category palette, plus the stopped colour */
+    /* the legend is the configured category palette, plus a hollow ring for stopped guests */
     var lg = document.getElementById('legend-g');
     if (lg) {
       lg.innerHTML = '<em>Guests</em>' + C.categories.map(function (k) {
         var h = C.palette[k] || '#8fb0d0';
         return '<span><i style="background:' + esc(h) + '"></i>' + esc(C.catName ? C.catName(k) : k) + '</span>';
       }).join('') +
-      '<span><i style="background:' + esc(C.palette.stopped) + '"></i>Stopped</span>';
+      '<span><i style="background:transparent;box-shadow:inset 0 0 0 1px #8a93a0"></i>Stopped</span>';
     }
     document.body.classList.toggle('no-cameras', !C.features.cameras);
     document.body.classList.toggle('no-audience', !C.features.audience);
     window.loadScripts([
       '/static/universe_layout.js?v=4',
-      '/static/motion.js?v=3',
+      '/static/motion.js?v=4',
       '/static/bodies3d.js?v=8',
-      '/static/nexus.js?v=62',
+      '/static/nexus.js?v=63',
       '/static/lightsync.js?v=18',
       '/static/showtime.js?v=10'
     ]);

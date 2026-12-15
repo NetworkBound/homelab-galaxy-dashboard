@@ -553,6 +553,95 @@ class Story(unittest.TestCase):
         self.assertEqual(T.problem_text("Alcatel Timetra TiMOS: Link down", "x")[0], "link down")
 
 
+def ups(**kw):
+    """sources.ups_body() shape: a rack UPS on line."""
+    d = {"ts": NOW - 20, "ok": True, "age_s": 20, "state": "online", "on_battery": False, "low_battery": False,
+         "charge_pct": 100, "runtime_s": 2460, "load_pct": 27, "load_w": 243, "nominal_w": 900, "input_v": 120,
+         "model": "Rack UPS 1500"}
+    d.update(kw)
+    return d
+
+
+UPS_DOWN = {"state": None, "on_battery": None, "low_battery": None, "charge_pct": None, "runtime_s": None,
+            "load_pct": None, "load_w": None, "nominal_w": None, "input_v": None}
+
+
+class PowerUps(unittest.TestCase):
+    def power(self, u="absent", **dkw):
+        d = copy.deepcopy(DATA)
+        d.update(dkw)
+        if u != "absent":
+            d["ups"] = u
+        return by_key(T.build(d, copy.deepcopy(UNI), copy.deepcopy(SHOW), now=NOW))["asp:power"]
+
+    def test_no_ups_source_leaves_the_stop_as_it_was(self):
+        base = self.power()
+        self.assertNotIn("UPS", facts(base))
+        never = dict(ups(ok=False, ts=None, age_s=None, reason="no reading yet"), **UPS_DOWN)
+        self.assertEqual(self.power(never), base)                # never answered: no UPS facts, nothing invented
+        self.assertEqual(self.power({}), base)
+        self.assertEqual(self.power("junk"), base)
+
+    def test_on_line(self):
+        a = self.power(ups())
+        self.assertEqual([f["k"] for f in a["facts"]], ["UPS", "Battery", "Load", "Server"])
+        f = facts(a)
+        self.assertEqual((f["UPS"]["v"], f["UPS"]["s"]), ("On line", "ok"))
+        self.assertEqual((f["Battery"]["v"], f["Battery"]["u"], f["Battery"]["s"]), ("100", "% \u00b7 41 min", ""))
+        self.assertEqual((f["Load"]["v"], f["Load"]["u"]), ("27", "% \u00b7 ~243 W"))
+        self.assertEqual(a["status"], "ok")
+        self.assertEqual(a["line"], self.power()["line"])        # the line stays about the servers
+        for x in a["facts"]:                                     # both screens clip: k 14, v 22, u 12
+            self.assertLessEqual(len(x["k"]), 12)
+            self.assertLessEqual(len(x.get("u") or ""), 12)
+
+    def test_on_battery_is_a_status(self):
+        a = self.power(ups(state="battery", on_battery=True, charge_pct=84, runtime_s=1500))
+        f = facts(a)
+        self.assertEqual((f["UPS"]["v"], f["UPS"]["s"], f["Battery"]["s"]), ("On battery", "warn", "warn"))
+        self.assertEqual(a["status"], "warn")
+        self.assertEqual(a["line"], "On battery \u00b7 25 min left at 27 % load")
+        self.assertEqual(a["story"][0], {"text": "Running on battery, 25 min left", "kind": "status", "prio": 1})
+        # nearly empty: critical, whichever of the three signals says so
+        for kw in ({"low_battery": True}, {"runtime_s": 240}, {"charge_pct": 15}):
+            a = self.power(ups(state="battery", on_battery=True, **kw))
+            self.assertEqual((a["status"], facts(a)["UPS"]["s"]), ("crit", "crit"), kw)
+        # runtime unknown: still says on battery, without a number
+        a = self.power(ups(state="battery", on_battery=True, runtime_s=None))
+        self.assertEqual(a["story"][0]["text"], "Running on battery")
+        self.assertEqual(facts(a)["Battery"]["u"], "%")
+
+    def test_on_battery_shows_even_when_telemetry_is_dead(self):
+        d = copy.deepcopy(DATA)
+        d["telemetry"] = {"up": False}
+        d["ups"] = ups(state="battery", on_battery=True, runtime_s=1500)
+        a = by_key(T.build(d, copy.deepcopy(UNI), {}, now=NOW))["asp:power"]
+        self.assertEqual((a["status"], facts(a)["UPS"]["v"]), ("warn", "On battery"))
+
+    def test_stale_ups_is_a_dash_with_its_age(self):
+        stale = dict(ups(ok=False, age_s=420, reason="stale"), **UPS_DOWN)
+        a = self.power(stale)
+        f = facts(a)
+        self.assertEqual((f["UPS"]["v"], f["UPS"]["u"], f["UPS"]["s"]), ("\u2013", "7 min ago", ""))
+        self.assertNotIn("Battery", f)
+        self.assertNotIn("Load", f)
+        self.assertEqual(a["status"], self.power()["status"])    # unknown is not an alarm
+        self.assertFalse([s for s in a.get("story", []) if "battery" in s["text"].lower()])
+        # and it never carries the aspect on its own: no live source -> the stop reads unavailable
+        d = copy.deepcopy(DATA)
+        d["telemetry"], d["ups"] = {"up": False}, stale
+        a = by_key(T.build(d, copy.deepcopy(UNI), {}, now=NOW))["asp:power"]
+        self.assertEqual(a["status"], "unknown")
+
+    def test_warm_inlet_outranks_the_battery_detail(self):
+        d = copy.deepcopy(DATA)
+        d["telemetry"]["inlet_c"] = 44.0
+        d["ups"] = ups()
+        a = by_key(T.build(d, copy.deepcopy(UNI), copy.deepcopy(SHOW), now=NOW))["asp:power"]
+        self.assertEqual([f["k"] for f in a["facts"]], ["UPS", "Inlet", "Battery", "Load"])
+        self.assertEqual(a["status"], "crit")
+
+
 class Install(unittest.TestCase):
     def test_route_and_cache(self):
         fake = types.ModuleType("flask")

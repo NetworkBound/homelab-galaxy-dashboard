@@ -8,6 +8,7 @@ JS parity tests run through `node` when it is on PATH and are skipped otherwise.
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -332,11 +333,15 @@ class TestSlots(Base):
              ("f0:00:00:00:00:02", "10.0.0.12", "p2", "phone")]
         res1, store = self.build(topo_fixture(extra_clients=c), all_fixture(), T0)
         slot = self.by_id(res1)["mac:f0:00:00:00:00:01"]["slot"]
-        res2, _ = self.build(topo_fixture(extra_clients=c[1:]), all_fixture(), T0 + 29 * DAY, store=store)
+        res2, _ = self.build(topo_fixture(extra_clients=c[1:]), all_fixture(), T0 + 3 * DAY, store=store)
         b = self.by_id(res2)["mac:f0:00:00:00:00:01"]
         self.assertEqual(b["status"], "down")
         self.assertEqual(b["slot"], slot)
         self.assertEqual(b["m"], {})                    # nothing measured -> nothing reported
+        # after AWAY_DROP_S it leaves the MAP, but its slot stays reserved until RETAIN_S
+        res2, _ = self.build(topo_fixture(extra_clients=c[1:]), all_fixture(), T0 + 29 * DAY - 60, store=store)
+        self.assertNotIn("mac:f0:00:00:00:00:01", self.by_id(res2))
+        self.assertEqual(res2["counts"]["hidden"], 1)
         # a newcomer during retention must not take the slot
         res3, _ = self.build(topo_fixture(extra_clients=c[1:] + [("f0:00:00:00:00:03", "10.0.0.13", "p3", "phone")]),
                              all_fixture(), T0 + 29 * DAY + 60, store=store)
@@ -355,7 +360,9 @@ class TestSlots(Base):
         slot = self.by_id(res1)["mac:f0:00:00:00:00:01"]["slot"]
         newc = ("f0:00:00:00:00:09", "10.0.0.19", "p9", "phone")
         res2, _ = self.build(topo_fixture(extra_clients=c[1:]), all_fixture(), T0 + 30 * DAY - 120, store=store)
-        self.assertIn("mac:f0:00:00:00:00:01", self.by_id(res2))
+        self.assertNotIn("mac:f0:00:00:00:00:01", self.by_id(res2))  # off the map ...
+        self.assertEqual(res2["counts"]["hidden"], 1)                # ... but still held in the registry
+        self.assertIn("mac:f0:00:00:00:00:01", store.data["bodies"])
         res3, _ = self.build(topo_fixture(extra_clients=c[1:] + [newc]), all_fixture(),
                              T0 + 30 * DAY + 120, store=store)
         ids = self.by_id(res3)
@@ -1055,7 +1062,6 @@ class TestSameDeviceStrong(unittest.TestCase):
                          ("ont-fsp150", "up", "10.0.0.100", "10.0.0.100"))
 
 
-
 # ---- traffic (CONTRACTS section 6) ------------------------------------------------------
 AP = "aa:00:00:00:00:03"
 NB_HOST = "08:5e:0d:00:00:01"
@@ -1374,8 +1380,8 @@ class TestTraffic(Base):
 
     def test_wan_entries(self):
         w = World()
-        w.flows = [("guest:pve2:101", None, "10.0.0.65", "198.41.192.47", 90_000.0, "QUIC", False),
-                   ("guest:pve2:121", None, "10.0.0.7", "40.160.141.58", 6_000.0, "WireGuard", False),
+        w.flows = [("guest:pve2:101", None, "10.0.0.65", "1.1.1.1", 90_000.0, "QUIC", False),
+                   ("guest:pve2:121", None, "10.0.0.7", "9.9.9.9", 6_000.0, "WireGuard", False),
                    ("guest:pve1:113", None, "10.0.0.185", "239.255.255.250", 3_000.0, "SSDP", False)]
         res, _, _ = self.run_world(w)
         wan = {x["system"]: x for x in res["traffic"]["wan"]}
@@ -1508,7 +1514,6 @@ class TestZabbixFeed(unittest.TestCase):
         self.assertEqual([b["id"] for b in res["bodies"] if b.get("lab")], ["mac:00:5e:07:b3:68:3f"])
 
 
-
 # ---- short names (CONTRACTS section 7) ---------------------------------------------------
 class TestShortNames(unittest.TestCase):
     def setUp(self):
@@ -1621,7 +1626,8 @@ class TestShortNames(unittest.TestCase):
         ids = {b["id"]: b for b in res["bodies"]}
         self.assertEqual(ids["mac:f0:00:00:00:00:01"]["short"], "Home Mini")
         self.assertEqual(ids["mac:f0:00:00:00:00:01"]["label"], "Google-Home-Mini")   # label untouched
-        self.assertNotIn("short", ids["ip:10.0.0.77"])
+        # an unnamed body is called by what it is, never by its address
+        self.assertEqual((ids["ip:10.0.0.77"]["label"], ids["ip:10.0.0.77"]["short"]), ("Device", "Device"))
         self.assertEqual({s["id"]: s["short"] for s in res["systems"]}["sys:pve2"], "PVE2")
 
 
@@ -1714,10 +1720,17 @@ class TestGrowth(Base):
         p1 = self.pos(res1)
         pve3 = {b: p for b, p in p1.items() if p[0] == "sys:pve3"}
         self.assertEqual(len(pve3), 21)
-        res2, _ = self.grow(BASE_NODES, T0 + 60 + 29 * DAY, store=store)      # node removed
+        res2, _ = self.grow(BASE_NODES, T0 + 60 + DAY // 2, store=store)      # node removed
         ids = self.by_id(res2)
         for bid, pos in pve3.items():
             self.assertEqual((ids[bid]["status"], self.pos(res2)[bid]), ("down", pos))
+        # its departed guests leave the map after a day; the host stays, and every slot is held
+        res2, _ = self.grow(BASE_NODES, T0 + 60 + 29 * DAY, store=store)
+        ids = self.by_id(res2)
+        left = [b for b in pve3 if b in ids]
+        self.assertEqual([ids[b]["class"] for b in left], ["pve_host"])
+        self.assertEqual((ids[left[0]]["status"], self.pos(res2)[left[0]]), ("down", pve3[left[0]]))
+        self.assertEqual(res2["counts"]["hidden"], 20)
         self.assertIn("sys:pve3", {s["id"] for s in res2["systems"]})
         res3, _ = self.grow(BASE_NODES + [PVE3], T0 + 60 + 29 * DAY + 600, store=store)   # back within 30 days
         self.assertEqual({b: p for b, p in self.pos(res3).items() if p[0] == "sys:pve3"}, pve3)
@@ -1812,7 +1825,6 @@ class TestBackups(unittest.TestCase):
         self.assertIn("prometheus down", later["error"])
 
 
-
 class TestLabGuests(Base):
     """lab: true comes ONLY from the PVE tag `lab` or UNIVERSE_LAB_VMIDS, never a description."""
 
@@ -1868,7 +1880,10 @@ class TestLabGuests(Base):
         self.assertEqual(b["vm:pve2:102"]["down_why"], "stopped")
         self.assertEqual(b["vm:pve2:101"]["down_why"], "gone")
         self.assertEqual(b["vm:pve2:101"]["gone_s"], 3600)
-        self.assertEqual(b["mac:aa:bb:cc:00:00:01"]["down_why"], "offline")
+        # a laptop that left is "not seen" (neutral), not an outage
+        self.assertEqual((b["mac:aa:bb:cc:00:00:01"]["down_why"], b["mac:aa:bb:cc:00:00:01"]["away"]), ("gone", True))
+        self.assertNotIn("away", b["vm:pve2:101"])           # a departed guest is gone, not "away"
+        self.assertEqual(res2["counts"]["away"], 1)
         self.assertEqual(sum(res2["counts"]["down_by"].values()), res2["counts"]["down"])
         self.assertNotIn("down_why", b["vm:pve2:101"] if b["vm:pve2:101"]["status"] != "down" else {})
 
@@ -1889,7 +1904,6 @@ class TestLabGuests(Base):
         self.assertEqual((s["guests"], s["backed"], s["missing"], s["stale7"], s["unverified"]), (1, 1, 0, 0, 1))
         self.assertEqual((s["lab_skipped"], s["lab_backed"]), (3, 1))
         self.assertEqual(s["worst"], [])
-
 
 
 class TestBackupRuns(unittest.TestCase):
@@ -1970,6 +1984,339 @@ class TestBackupRuns(unittest.TestCase):
         g = b2["runs"][0]
         self.assertTrue(g["stale"]); self.assertEqual(g["stale_s"], 300); self.assertEqual(g["ok"], 2)
         self.assertFalse(b2["runs"][1].get("stale"))
+
+
+# ---- names, presence, one count ---------------------------------------
+ADDR = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}", re.I)
+P_PHONE = ("f0:00:00:00:00:01", "10.0.0.11", "Pixel-8", "phone")
+P_OTHER = ("f0:00:00:00:00:02", "10.0.0.12", "Kitchen-Display", "av")
+
+
+def reported_down(topo, *macs):
+    for n in topo["nodes"]:
+        if n["id"] in ["client:" + m for m in macs]:
+            n["status"] = "down"
+    return topo
+
+
+class TestPresence(Base):
+    """Down (red) is an outage of something that should be on. A personal device that left is
+    "not seen" (down_why gone + away). Long-gone things leave the map; their slots stay held."""
+
+    def test_personal_device_goes_away_then_leaves_the_map_and_returns_to_its_slot(self):
+        res1, store = self.build(topo_fixture(extra_clients=[P_PHONE, P_OTHER]), all_fixture(), T0)
+        slot = self.by_id(res1)["mac:f0:00:00:00:00:01"]["slot"]
+        shells = {s["id"]: s["shells"] for s in res1["systems"]}
+        res2, _ = self.build(topo_fixture(extra_clients=[P_OTHER]), all_fixture(), T0 + 3 * DAY, store=store)
+        b = self.by_id(res2)["mac:f0:00:00:00:00:01"]
+        self.assertEqual((b["status"], b["down_why"], b["away"], b["slot"]), ("down", "gone", True, slot))
+        self.assertEqual((res2["counts"]["away"], res2["counts"]["hidden"]), (1, 0))
+        res3, _ = self.build(topo_fixture(extra_clients=[P_OTHER]), all_fixture(), T0 + U.AWAY_DROP_S + 3600, store=store)
+        self.assertNotIn("mac:f0:00:00:00:00:01", self.by_id(res3))
+        self.assertEqual((res3["counts"]["away"], res3["counts"]["hidden"]), (0, 1))
+        self.assertEqual(res3["counts"]["total"], len(res3["bodies"]))
+        # the ring does not re-space when a body drops off, and a newcomer does not take the slot
+        self.assertEqual({s["id"]: s["shells"] for s in res3["systems"]}, shells)
+        new = ("f0:00:00:00:00:03", "10.0.0.13", "Tablet-3", "phone")
+        res4, _ = self.build(topo_fixture(extra_clients=[P_OTHER, new]), all_fixture(), T0 + 20 * DAY, store=store)
+        self.assertNotEqual(self.by_id(res4)["mac:f0:00:00:00:00:03"]["slot"], slot)
+        res5, _ = self.build(topo_fixture(extra_clients=[P_PHONE, P_OTHER, new]), all_fixture(), T0 + 21 * DAY, store=store)
+        b = self.by_id(res5)["mac:f0:00:00:00:00:01"]
+        self.assertEqual((b["status"], b["slot"]), ("up", slot))
+        self.assertNotIn("away", b)
+        self.assertEqual(res5["counts"]["hidden"], 0)
+
+    def test_reported_offline_personal_device_is_away_infrastructure_is_red(self):
+        cam = ("ec:71:db:00:00:09", "10.0.0.61", "Garage Camera", "unknown")
+        c = [P_PHONE, P_OTHER, cam]
+        _, store = self.build(topo_fixture(extra_clients=c), all_fixture(), T0)
+        topo = reported_down(topo_fixture(extra_clients=c), P_PHONE[0], P_OTHER[0], cam[0])
+        res, _ = self.build(topo, all_fixture(), T0 + 3600, store=store)
+        b = self.by_id(res)
+        for mac in (P_PHONE[0], P_OTHER[0]):
+            self.assertEqual((b["mac:" + mac]["down_why"], b["mac:" + mac].get("away")), ("gone", True), mac)
+        self.assertEqual(b["mac:" + cam[0]]["down_why"], "offline")      # a camera that drops is an outage
+        self.assertNotIn("away", b["mac:" + cam[0]])
+        self.assertEqual(res["counts"]["down_by"]["offline"], 1)
+        self.assertEqual(res["counts"]["away"], 2)
+
+    def test_long_dead_infrastructure_turns_neutral_then_leaves(self):
+        cam = ("ec:71:db:00:00:09", "10.0.0.61", "Garage Camera", "unknown")
+        _, store = self.build(topo_fixture(extra_clients=[cam]), all_fixture(), T0)
+        down = lambda: reported_down(topo_fixture(extra_clients=[cam]), cam[0])
+        res, _ = self.build(down(), all_fixture(), T0 + 6 * DAY, store=store)
+        self.assertEqual(self.by_id(res)["mac:" + cam[0]]["down_why"], "offline")
+        res, _ = self.build(down(), all_fixture(), T0 + 8 * DAY, store=store)
+        b = self.by_id(res)["mac:" + cam[0]]
+        self.assertEqual(b["down_why"], "gone")                          # a week on: no longer an alarm
+        self.assertNotIn("away", b)
+        self.assertEqual(res["counts"]["down_by"]["offline"], 0)
+        res, _ = self.build(down(), all_fixture(), T0 + 15 * DAY, store=store)
+        self.assertNotIn("mac:" + cam[0], self.by_id(res))
+        self.assertEqual(res["counts"]["hidden"], 1)
+
+    def test_store_from_before_the_clock_ages_from_deploy_day(self):
+        """A record with no last_up (every record on deploy day) is not read as long dead."""
+        cam = ("ec:71:db:00:00:09", "10.0.0.61", "Garage Camera", "unknown")
+        _, store = self.build(topo_fixture(extra_clients=[cam]), all_fixture(), T0)
+        for r in store.data["bodies"].values():
+            r.pop("last_up", None)
+        down = lambda: reported_down(topo_fixture(extra_clients=[cam]), cam[0])
+        t = T0 + 60 * DAY
+        res, _ = self.build(down(), all_fixture(), t, store=store)
+        self.assertEqual(self.by_id(res)["mac:" + cam[0]]["down_why"], "offline")
+        self.assertEqual(res["counts"]["hidden"], 0)
+        res, _ = self.build(down(), all_fixture(), t + 8 * DAY, store=store)
+        self.assertEqual(self.by_id(res)["mac:" + cam[0]]["down_why"], "gone")
+        res, _ = self.build(down(), all_fixture(), t + 15 * DAY, store=store)
+        self.assertNotIn("mac:" + cam[0], self.by_id(res))
+
+    def test_hosts_gateways_and_declared_gear_never_leave(self):
+        _, store = self.build(topo_fixture(), all_fixture(), T0)
+        topo = topo_fixture()
+        topo["nodes"] = [n for n in topo["nodes"] if n["kind"] != "pvehost" and n["kind"] != "guest"]
+        topo["links"] = [l for l in topo["links"] if "pve:" not in l["source"] and "pve:" not in l["target"]]
+        for n in topo["nodes"]:
+            if n["kind"] == "gateway":
+                n["status"] = "down"
+        res, _ = self.build(topo, all_fixture(), T0 + 25 * DAY, store=store)
+        b = {x["class"]: x for x in res["bodies"]}
+        self.assertEqual((b["pve_host"]["status"], b["pve_host"]["down_why"]), ("down", "gone"))
+        self.assertNotIn("away", b["pve_host"])
+        self.assertEqual((b["gateway"]["status"], b["gateway"]["down_why"]), ("down", "offline"))   # still red
+        self.assertNotIn("guest_lxc", b)                                  # its departed guest left after a day
+        # apply_presence directly: a declared device is pinned whatever its class and age
+        old = {"id": "mac:aa:aa:aa:00:00:01", "label": "Bench switch", "class": "switch", "status": "down",
+               "down_why": "offline", "m": {"offline_h": 24 * 400}, "src": ["declared"]}
+        lab = dict(old, id="mac:aa:aa:aa:00:00:02", src=["unifi"], lab=True)
+        keep, hidden = U.apply_presence([old, lab], {}, T0)
+        self.assertEqual((len(keep), hidden), (2, 0))
+        self.assertEqual([x["down_why"] for x in keep], ["offline", "offline"])
+
+    def test_unreachable_feed_is_not_away(self):
+        """While the feeds do not answer, nobody ages away and nobody leaves."""
+        anon = ("f2:00:00:00:00:07", "10.0.0.57", "iPhone", "phone")       # randomised MAC, model name
+        c = [P_PHONE, anon]
+        _, store = self.build(topo_fixture(extra_clients=c), all_fixture(), T0)
+        # 1) the topology feed is stale for 20 days: unknown, on the map, not away
+        res, _ = self.build(topo_fixture(), all_fixture(), T0 + 20 * DAY, store=store, fresh=False)
+        b = self.by_id(res)
+        for mac in (P_PHONE[0], anon[0]):
+            self.assertEqual(b["mac:" + mac]["status"], "unknown", mac)
+            self.assertNotIn("away", b["mac:" + mac])
+        self.assertEqual((res["counts"]["hidden"], res["counts"]["away"]), (0, 0))
+        # 2) a degraded build (UniFi answers a short list): the clients are missing from the feed, but the
+        #    presence clock stopped at the last healthy build, so neither is dropped (the anonymous one has
+        #    only a one-day hold)
+        obs = U.observe(topo_fixture(), all_fixture(), now=T0 + 20 * DAY)
+        res = U.build(obs, store, now=T0 + 20 * DAY, fresh=True, topo=topo_fixture(),
+                      degraded="unifi station list short (3 of 90)")
+        b = self.by_id(res)
+        self.assertIn("mac:" + P_PHONE[0], b)
+        self.assertIn("mac:" + anon[0], b)
+        self.assertEqual(res["counts"]["hidden"], 0)
+        # 3) the feeds answer again and they are still missing: now the clock runs
+        res, _ = self.build(topo_fixture(), all_fixture(), T0 + 20 * DAY + 600, store=store)
+        b = self.by_id(res)
+        self.assertNotIn("mac:" + anon[0], b)
+        self.assertNotIn("mac:" + P_PHONE[0], b)
+        self.assertEqual(res["counts"]["hidden"], 2)
+
+    def test_anonymous_phone_holds_a_day(self):
+        anon = ("f2:00:00:00:00:07", "10.0.0.57", "iPhone", "phone")
+        _, store = self.build(topo_fixture(extra_clients=[anon]), all_fixture(), T0)
+        res, _ = self.build(topo_fixture(), all_fixture(), T0 + 3600, store=store)
+        b = self.by_id(res)["mac:" + anon[0]]
+        self.assertEqual((b["down_why"], b["away"], b["anon"], b["short"]), ("gone", True, True, "iPhone"))
+        res, _ = self.build(topo_fixture(), all_fixture(), T0 + DAY + 3600, store=store)
+        self.assertNotIn("mac:" + anon[0], self.by_id(res))
+
+    def test_stopped_guest_stays_and_departed_guest_leaves_after_a_day(self):
+        g = (("pve2", 101, "pihole", "lxc"), ("pve2", 102, "win", "qemu"))
+        _, store = self.build(topo_fixture(guests=g), all_fixture(), T0)
+
+        def later(dt):
+            topo = topo_fixture(guests=g[1:])
+            for n in topo["nodes"]:
+                if n["id"] == "guest:pve2:102":
+                    n["status"] = "down"
+            return self.build(topo, all_fixture(), T0 + dt, store=store)[0]
+        b = self.by_id(later(3600))
+        self.assertEqual((b["vm:pve2:101"]["down_why"], b["vm:pve2:102"]["down_why"]), ("gone", "stopped"))
+        res = later(40 * DAY // 2)
+        b = self.by_id(res)
+        self.assertNotIn("vm:pve2:101", b)                       # removed from Proxmox: off after a day
+        self.assertEqual(b["vm:pve2:102"]["down_why"], "stopped")  # a stopped guest is still a guest
+        self.assertEqual(res["counts"]["down_by"], {"offline": 0, "stopped": 1, "gone": 0})
+
+
+class TestNames(Base):
+    def test_no_body_is_labelled_with_an_address_or_an_id(self):
+        c = [("f0:00:00:00:00:07", "10.0.0.57", "10.0.0.57", "unknown"),
+             ("f0:00:00:00:06:66", "10.0.0.58", "f0:00:00:00:06:66", "unknown"),
+             ("f0:00:00:00:1c:96", "10.0.0.59", "wiz_001c96", "unknown"),
+             ("f0:00:00:00:00:08", "10.0.0.60", "Kitchen-Display", "av"),
+             ("f0:00:00:00:00:09", "10.0.0.62", "build-20261214", "pc")]
+        res, _ = self.build(topo_fixture(extra_clients=c), all_fixture(unknown=["10.0.0.77"]), T0)
+        b = self.by_id(res)
+        got = {k: (b[k]["label"], b[k].get("short"), b[k].get("anon")) for k in
+               ("mac:f0:00:00:00:00:07", "mac:f0:00:00:00:06:66", "mac:f0:00:00:00:1c:96", "ip:10.0.0.77")}
+        self.assertEqual(got, {"mac:f0:00:00:00:00:07": ("Device", "Device", True),
+                               "mac:f0:00:00:00:06:66": ("Device", "Device", True),
+                               "mac:f0:00:00:00:1c:96": ("Bulb", "Bulb", True),
+                               "ip:10.0.0.77": ("Device", "Device", True)})
+        self.assertEqual(b["mac:f0:00:00:00:1c:96"]["class"], "iot")      # a WiZ bulb, not "unknown"
+        self.assertEqual(b["mac:f0:00:00:00:00:08"]["label"], "Kitchen-Display")
+        self.assertNotIn("anon", b["mac:f0:00:00:00:00:08"])
+        self.assertEqual(b["mac:f0:00:00:00:00:09"]["label"], "build-20261214")   # a hostname, not an id
+        for x in res["bodies"]:
+            for k in ("label", "short"):
+                self.assertIsNone(ADDR.search(str(x.get(k) or "")), (x["id"], k, x.get(k)))
+                self.assertNotEqual(x.get(k), x["id"])
+        # several unnamed devices share the word: no id tail is appended to tell them apart
+        self.assertEqual(sorted(x["short"] for x in res["bodies"] if x.get("anon")), ["Bulb", "Device", "Device", "Device"])
+
+    def test_raw_label_and_guest_names(self):
+        for raw in ("10.0.0.5", "f0:00:00:00:06:66", "f0-00-00-00-06-66", "wiz_a1b2c3", "espressif-a1b2c3",
+                    "ip:10.0.0.5", ""):
+            self.assertTrue(U.raw_label(raw), raw)
+        for ok in ("Storage Room", "work-laptop", "build-20261214", "iPhone", "dev-tools", "pve-node-2", "USW 24"):
+            self.assertFalse(U.raw_label(ok), ok)
+        # a Proxmox guest's name is the operator's, whatever it looks like
+        self.assertFalse(U.is_anon({"id": "vm:pve1:111", "label": "wiz_a1b2c3"}))
+        self.assertTrue(U.is_anon({"id": "mac:f2:00:00:00:00:01", "label": "iPhone"}))     # randomised MAC
+        self.assertFalse(U.is_anon({"id": "mac:f0:00:00:00:00:01", "label": "iPhone"}))    # factory MAC
+
+    def test_classes_from_what_the_feeds_already_say(self):
+        self.assertEqual(U.client_class(None, "wiz_a1b2c3"), "iot")
+        self.assertEqual(U.client_class("unknown", "x", vendor="WiZ Connected Lighting"), "iot")
+        self.assertEqual(U.client_class("unknown", "Watch"), "phone")
+        self.assertEqual(U.client_class("unknown", "watchtower"), "unknown")       # a word, not a substring
+        self.assertEqual(U.client_class("printer", "ilo", vendor="Hewlett Packard Enterprise"), "server")
+        self.assertEqual(U.client_class("printer", "OfficeJet", vendor="Hewlett Packard"), "printer")
+        self.assertEqual(U.client_class("unknown", "x", vendor="Hewlett Packard Enterprise"), "server")
+        self.assertEqual(U.client_class("phone", "wiz_a1b2c3"), "phone")           # a real category wins
+
+    def test_ping_only_address_outside_the_lans_is_not_a_home_device(self):
+        alld = all_fixture(unknown=["10.0.200.33", "10.0.0.77", "10.0.2.50"])
+        excluded = []
+        res, _ = self.build(topo_fixture(), alld, T0, gw_lan=("10.0.0.1", "10.0.9.2"), excluded=excluded)
+        ids = set(self.by_id(res))
+        self.assertIn("ip:10.0.0.77", ids)
+        self.assertIn("ip:10.0.2.50", ids)                            # the remote site keeps its own
+        self.assertNotIn("ip:10.0.200.33", ids)
+        self.assertEqual([e["key"] for e in excluded if e["feed"] == "probe"], ["10.0.200.33"])
+        # without the gateway's LAN list (harness, first build) nothing is dropped on a guess
+        res, _ = U.build(U.observe(topo_fixture(), alld, now=T0), U.Store(self.path + "2"), now=T0, topo=topo_fixture()), 0
+        self.assertIn("ip:10.0.200.33", {b["id"] for b in res["bodies"]})
+
+
+class TestOneDevice(Base):
+    """Duplicates the data itself proves are one machine."""
+
+    def labels(self, res):
+        return sorted(b["label"] for b in res["bodies"] if b["system"] == "sys:home")
+
+    def test_two_nics_of_one_board_are_one_body(self):
+        c = [("f0:00:0a:00:00:10", "10.0.0.30", "Windows PC", "pc"),
+             ("f0:00:0a:00:00:11", "10.0.0.31", "Windows PC", "pc"),
+             ("f0:00:0a:00:00:40", "10.0.0.32", "Office PC", "pc"),
+             ("f0:00:0a:00:00:90", "10.0.0.33", "Office PC", "pc")]      # same name, MACs far apart: two machines
+        res1, store = self.build(topo_fixture(extra_clients=c), all_fixture(), T0)
+        self.assertEqual(self.labels(res1).count("Windows PC"), 2)
+        res2, _ = self.build(topo_fixture(extra_clients=c), all_fixture(), T0 + 60, store=store)
+        self.assertEqual(self.labels(res2).count("Windows PC"), 1)
+        self.assertEqual(self.labels(res2).count("Office PC"), 2)
+        pc = [b for b in res2["bodies"] if b["label"] == "Windows PC"][0]
+        self.assertEqual((pc["status"], pc.get("short")), ("up", "Windows PC"))    # no "00"/"01" suffix left
+
+    def test_laptop_that_rotates_its_mac_is_one_body(self):
+        a = ("f2:00:00:00:00:01", "10.0.0.40", "work-laptop", "pc")
+        b2 = ("f6:00:00:00:00:02", "10.0.0.41", "work-laptop", "pc")
+        _, store = self.build(topo_fixture(extra_clients=[a]), all_fixture(), T0)
+        self.build(topo_fixture(extra_clients=[b2]), all_fixture(), T0 + DAY, store=store)
+        res, _ = self.build(topo_fixture(extra_clients=[b2]), all_fixture(), T0 + DAY + 60, store=store)
+        mine = [x for x in res["bodies"] if x["label"] == "work-laptop"]
+        self.assertEqual([(x["id"], x["status"]) for x in mine], [("mac:" + b2[0], "up")])    # the one online now
+        # it comes back on the old MAC: still the one body
+        res, _ = self.build(topo_fixture(extra_clients=[a]), all_fixture(), T0 + 2 * DAY, store=store)
+        mine = [x for x in res["bodies"] if x["label"] == "work-laptop"]
+        self.assertEqual([x["status"] for x in mine], ["up"])
+
+    def test_model_names_and_simultaneous_hosts_never_merge(self):
+        c = [("f2:00:00:00:00:01", "10.0.0.40", "iPhone", "phone"),
+             ("f6:00:00:00:00:02", "10.0.0.41", "iPhone", "phone"),
+             ("f2:00:00:00:00:03", "10.0.0.42", "lab-node", "pc"),
+             ("f6:00:00:00:00:04", "10.0.0.43", "lab-node", "pc")]       # both online: two machines
+        _, store = self.build(topo_fixture(extra_clients=c), all_fixture(), T0)
+        res, _ = self.build(topo_fixture(extra_clients=c), all_fixture(), T0 + 60, store=store)
+        self.assertEqual(self.labels(res).count("iPhone"), 2)
+        self.assertEqual(self.labels(res).count("lab-node"), 2)
+        res, _ = self.build(topo_fixture(extra_clients=c[2:]), all_fixture(), T0 + 3600, store=store)
+        self.assertEqual(self.labels(res).count("iPhone"), 2)              # both away, still two phones
+
+    def test_home_camera_is_one_body_at_home_remote_cameras_stay_remote(self):
+        cam = ("ec:71:db:00:00:01", "10.0.0.60", "Hallway camera", "unknown")
+        alld = all_fixture(cameras=["hallway", "front_door"])
+        # before the fold existed the registry held a Frigate twin under the remote site
+        res0, store = self.build(topo_fixture(), alld, T0)
+        self.assertEqual(self.by_id(res0)["name:camera:hallway"]["system"], "sys:remote")
+        self.build(topo_fixture(extra_clients=[cam]), alld, T0 + 60, store=store)
+        res, _ = self.build(topo_fixture(extra_clients=[cam]), alld, T0 + 120, store=store)
+        b = self.by_id(res)
+        self.assertNotIn("name:camera:hallway", b)
+        home = b["mac:" + cam[0]]
+        self.assertEqual((home["class"], home["status"], home["m"].get("fps")), ("camera", "up", 5.0))
+        self.assertNotEqual(home["system"], "sys:remote")
+        self.assertIn("frigate", home["src"])
+        self.assertEqual(b["name:camera:front_door"]["system"], "sys:remote")       # the remote NVR's camera
+        self.assertEqual(sum(1 for x in res["bodies"] if x["class"] == "camera"), 2)
+        # on the LAN but not streaming is a camera fault
+        alld["frigate"]["cams"][0]["fps"] = 0.0
+        res, _ = self.build(topo_fixture(extra_clients=[cam]), alld, T0 + 180, store=store)
+        self.assertEqual(self.by_id(res)["mac:" + cam[0]]["status"], "down")
+
+
+class TestGuestCounts(unittest.TestCase):
+    GUESTS = ([{"node": "pve2", "vmid": i, "status": "running"} for i in range(91)]
+              + [{"node": "pve2", "vmid": 200 + i, "status": "stopped"} for i in range(8)]
+              + [{"node": "pve1", "vmid": 300 + i, "status": "running"} for i in range(24)]
+              + [{"node": "pve1", "vmid": 400 + i, "status": "stopped"} for i in range(9)]
+              + [{"node": "pve3", "vmid": 500 + i, "status": "running"} for i in range(5)])
+
+    def test_the_one_definition(self):
+        gc = U.guest_counts(self.GUESTS)
+        self.assertEqual((gc["running"], gc["total"]), (120, 137))
+        self.assertEqual(gc["by_node"], {"pve1": {"running": 24, "total": 33}, "pve2": {"running": 91, "total": 99},
+                                         "pve3": {"running": 5, "total": 5}})
+
+    def test_proxmox_not_answered_is_absent_not_zero(self):
+        for g in (None, [], {}, "x"):
+            self.assertIsNone(U.guest_counts(g))
+
+    def test_universe_exposes_it_per_system(self):
+        d = tempfile.mkdtemp(prefix="universe-test-")
+        try:
+            topo, stas, gmac = pve_world(BASE_NODES)
+            data = dict(all_fixture(), topology=topo, guests=[
+                {"node": "pve2", "vmid": 1, "status": "running"},
+                {"node": "pve2", "vmid": 2, "status": "stopped"},
+                {"node": "pve1", "vmid": 3, "status": "running"}])
+            res = U.build_from_data(data, U.Store(os.path.join(d, "s")), now=T0)
+            self.assertEqual((res["counts"]["guests"]["running"], res["counts"]["guests"]["total"]), (2, 3))
+            sy = {s["id"]: s for s in res["systems"]}
+            self.assertEqual(sy["sys:pve2"]["guests"], {"running": 1, "total": 2})
+            self.assertEqual(sy["sys:pve1"]["guests"], {"running": 1, "total": 1})
+            others = [s for i, s in sy.items() if i not in ("sys:pve2", "sys:pve1")]
+            self.assertTrue(others)
+            for s in others:                                       # only a Proxmox node has guests
+                self.assertNotIn("guests", s)
+            # Proxmox has not answered: the key is absent (the screens fall back; nobody prints 0)
+            res = U.build_from_data(dict(data, guests=[]), U.Store(os.path.join(d, "s2")), now=T0)
+            self.assertNotIn("guests", res["counts"])
+            self.assertNotIn("guests", {s["id"]: s for s in res["systems"]}["sys:pve1"])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,106 @@
+{
+ "status": "success",
+ "data": {
+  "resultType": "vector",
+  "result": [
+   {
+    "metric": {
+     "__name__": "ups_battery_charge_percent",
+     "instance": "pve1",
+     "job": "node",
+     "ups": "rack"
+    },
+    "value": [
+     1797297872.512,
+     "100"
+    ]
+   },
+   {
+    "metric": {
+     "__name__": "ups_battery_runtime_seconds",
+     "instance": "pve1",
+     "job": "node",
+     "ups": "rack"
+    },
+    "value": [
+     1797297872.512,
+     "2460"
+    ]
+   },
+   {
+    "metric": {
+     "__name__": "ups_info",
+     "instance": "pve1",
+     "job": "node",
+     "ups": "rack",
+     "model": "Rack UPS 1500",
+     "status": "OL"
+    },
+    "value": [
+     1797297872.512,
+     "1"
+    ]
+   },
+   {
+    "metric": {
+     "__name__": "ups_input_voltage_volts",
+     "instance": "pve1",
+     "job": "node",
+     "ups": "rack"
+    },
+    "value": [
+     1797297872.512,
+     "120"
+    ]
+   },
+   {
+    "metric": {
+     "__name__": "ups_load_percent",
+     "instance": "pve1",
+     "job": "node",
+     "ups": "rack"
+    },
+    "value": [
+     1797297872.512,
+     "27"
+    ]
+   },
+   {
+    "metric": {
+     "__name__": "ups_read_ok",
+     "instance": "pve1",
+     "job": "node",
+     "ups": "rack"
+    },
+    "value": [
+     1797297872.512,
+     "1"
+    ]
+   },
+   {
+    "metric": {
+     "__name__": "ups_read_timestamp_seconds",
+     "instance": "pve1",
+     "job": "node",
+     "ups": "rack"
+    },
+    "value": [
+     1797297872.512,
+     "1797297863"
+    ]
+   },
+   {
+    "metric": {
+     "__name__": "ups_realpower_nominal_watts",
+     "instance": "pve1",
+     "job": "node",
+     "ups": "rack"
+    },
+    "value": [
+     1797297872.512,
+     "900"
+    ]
+   }
+  ]
+ }
+}
